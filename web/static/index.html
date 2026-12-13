@@ -31,21 +31,37 @@
   </main>
 
   <aside class="panel">
-    <nav class="tabs" role="tablist">
+    <section class="signin" id="signin" hidden>
+      <h2>Sign in to plan a trip</h2>
+      <p class="note">The map and live charger status are public. Planning, booking and paying need an account.</p>
+      <form id="signin-form">
+        <label>Email <input type="email" id="si-email" autocomplete="username" required></label>
+        <label>Password <input type="password" id="si-password" autocomplete="current-password" required></label>
+        <div class="actions"><button type="submit" class="primary">Sign in</button></div>
+        <div id="si-msg" role="alert"></div>
+      </form>
+      <p class="note">Running locally? <code>evcharge seed</code> writes the demo accounts to <code>data/demo-credentials.txt</code>.</p>
+    </section>
+
+    <div class="who" id="who" hidden>
+      <span>Signed in as <b id="who-name"></b> <span id="who-role"></span></span>
+      <button class="mini" id="logout-btn">Sign out</button>
+    </div>
+    <nav class="tabs" role="tablist" id="tabs" hidden>
       <button role="tab" data-tab="trip" aria-selected="true">Trip</button>
       <button role="tab" data-tab="chargers">Chargers</button>
-      <button role="tab" data-tab="jobs">Jobs</button>
-      <button role="tab" data-tab="lab">Booking lab</button>
-      <button role="tab" data-tab="audit">Audit</button>
+      <button role="tab" data-tab="jobs" data-op hidden>Jobs</button>
+      <button role="tab" data-tab="lab" data-op hidden>Booking lab</button>
+      <button role="tab" data-tab="audit" data-op hidden>Audit</button>
     </nav>
 
-    <section class="tab" id="tab-trip">
+    <section class="tab" id="tab-trip" hidden>
       <form id="trip-form">
         <div class="ends">
           <div><span class="pin a">A</span><span id="origin-label">Pick a start on the map</span></div>
           <div><span class="pin b">B</span><span id="dest-label">Pick a destination</span></div>
         </div>
-        <label>Driver and car
+        <label data-op hidden>Plan as driver
           <select id="driver"></select>
         </label>
         <div class="row2">

@@ -1,0 +1,5 @@
+-- Reverses 0006.
+DROP TABLE IF EXISTS webhook_events;
+DROP TABLE IF EXISTS payments;
+DROP TABLE IF EXISTS sessions;
+ALTER TABLE drivers DROP COLUMN IF EXISTS role, DROP COLUMN IF EXISTS password_hash;

@@ -62,6 +62,7 @@ type Trip struct {
 	Plan      *StoredPlan       `json:"plan"`
 	Bookings  []booking.Booking `json:"bookings,omitempty"`
 	Position  *Position         `json:"position,omitempty"`
+	Payments  any               `json:"payments,omitempty"` // filled in by the API
 	UpdatedAt time.Time         `json:"updated_at"`
 }
 
@@ -265,9 +266,10 @@ func getTrip(ctx context.Context, q jobs.DBTX, id int64, lock bool) (*Trip, erro
 	return t, nil
 }
 
-// List returns recent trips without bookings.
-func (s *Service) List(ctx context.Context, limit int) ([]Trip, error) {
-	rows, err := s.DB.Query(ctx, `SELECT id FROM trips ORDER BY id DESC LIMIT $1`, limit)
+// List returns recent trips without bookings: one driver's, or everyone's
+// when driverID is 0.
+func (s *Service) List(ctx context.Context, driverID, limit int) ([]Trip, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id FROM trips WHERE ($1 = 0 OR driver_id = $1) ORDER BY id DESC LIMIT $2`, driverID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -284,21 +286,6 @@ func (s *Service) List(ctx context.Context, limit int) ([]Trip, error) {
 		out = append(out, *t)
 	}
 	return out, nil
-}
-
-// PayAll confirms every pending booking of a trip at once.
-func (s *Service) PayAll(ctx context.Context, actor string, id int64) (int64, error) {
-	var n int64
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		if err := db.SetActor(ctx, tx, actor); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `UPDATE bookings SET status = 'confirmed', paid_at = now()
-		                         WHERE trip_id = $1 AND status = 'pending_payment'`, id)
-		n = tag.RowsAffected()
-		return err
-	})
-	return n, err
 }
 
 // Cancel cancels a trip and frees every live booking it holds.

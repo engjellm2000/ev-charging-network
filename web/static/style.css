@@ -16,6 +16,7 @@
   --body: "Barlow", "Segoe UI", system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
 body { font: 400 14px/1.45 var(--body); color: var(--ink); background: var(--paper); }
 button, input, select { font: inherit; color: inherit; }
@@ -78,6 +79,16 @@ h2.sub { font: 600 18px var(--cond); margin: 26px 0 8px; }
 .note { color: var(--ink-2); margin: 0 0 14px; max-width: 60ch; }
 
 label { display: block; font-weight: 500; margin: 10px 0; }
+input[type=email], input[type=password] { display: block; width: 100%; margin-top: 4px; padding: 7px 8px; border: 1px solid var(--rule); background: #fff; border-radius: 3px; }
+.signin { padding: 28px 24px; overflow-y: auto; }
+.signin h2 { font: 700 26px/1.1 var(--cond); margin: 0 0 8px; }
+.signin code { font-size: 13px; }
+#si-msg { color: var(--hot); min-height: 1.4em; }
+.who { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 20px 0; color: var(--ink-2); }
+.who b { color: var(--ink); font-weight: 600; }
+#who-role { font: 600 13px var(--cond); color: var(--busy); }
+.payments { list-style: none; padding: 0; margin: 6px 0 10px; color: var(--ink-2); }
+.payments .succeeded { color: var(--ok); } .payments .refund_due, .payments .failed { color: var(--hot); }
 label output { float: right; font: 600 15px var(--cond); }
 select, input[type=number] { display: block; width: 100%; margin-top: 4px; padding: 7px 8px; border: 1px solid var(--rule); background: #fff; border-radius: 3px; }
 input[type=range] { width: 100%; accent-color: var(--route); }

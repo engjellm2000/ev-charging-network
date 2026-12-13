@@ -16,53 +16,132 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"evcharge/internal/app"
+	"evcharge/internal/auth"
 	"evcharge/internal/booking"
 	"evcharge/internal/jobs"
+	"evcharge/internal/payments"
 	"evcharge/internal/planner"
+	"evcharge/internal/ratelimit"
 	"evcharge/internal/roadgraph"
 	"evcharge/internal/telemetry"
 	"evcharge/internal/trip"
 )
 
 type Server struct {
-	App    *app.App
-	Static fs.FS
+	App           *app.App
+	Static        fs.FS
+	Auth          *auth.Store
+	Payments      *payments.Service
+	Mock          *payments.MockProvider // nil unless -mock-payments
+	WebhookSecret []byte
+	SecureCookies bool // set the cookie's Secure flag (behind HTTPS)
+	TrustProxy    bool // trust X-Forwarded-For for client IPs
+
+	// Rate limits. Created by Routes if nil.
+	APILimit     *ratelimit.Limiter // every API call, per user or IP
+	LoginIPLimit *ratelimit.Limiter // login attempts per IP
+	LoginIDLimit *ratelimit.Limiter // login attempts per email (stops spraying one account from many IPs)
+	HeavyLimit   *ratelimit.Limiter // expensive calls: planning, the lab, workflows
 }
 
+// Routes builds the handler. Access levels:
+//
+//	public    map, stations, live feed, login, static files
+//	user      own trips, bookings, payments, charts
+//	operator  fault injection, lab, jobs, workflows, audit, all drivers
+//
+// The payment webhook and the mock provider's checkout pages sit outside
+// the session middleware: the webhook authenticates by signature, and
+// checkout pages belong to the (pretend) provider, not to our API.
 func (s *Server) Routes() http.Handler {
+	if s.APILimit == nil {
+		s.APILimit = ratelimit.New(20, 60) // 20 req/s sustained, bursts of 60
+	}
+	if s.LoginIPLimit == nil {
+		s.LoginIPLimit = ratelimit.PerMinute(10, 10)
+	}
+	if s.LoginIDLimit == nil {
+		s.LoginIDLimit = ratelimit.PerMinute(5, 5)
+	}
+	if s.HeavyLimit == nil {
+		s.HeavyLimit = ratelimit.PerMinute(30, 10)
+	}
+	user, op := auth.RequireUser, auth.RequireOperator
+	heavy := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if ok, wait := s.HeavyLimit.Allow(s.clientKey(r)); !ok {
+				ratelimit.TooMany(w, wait)
+				return
+			}
+			h(w, r)
+		}
+	}
+
 	m := http.NewServeMux()
+	m.HandleFunc("POST /api/login", s.login)
+	m.HandleFunc("POST /api/logout", s.logout)
+	m.HandleFunc("GET /api/me", s.me)
+
 	m.HandleFunc("GET /api/graph", s.graph)
 	m.HandleFunc("GET /api/stations", s.stations)
-	m.HandleFunc("GET /api/drivers", s.drivers)
-
-	m.HandleFunc("GET /api/bookings", s.listBookings)
-	m.HandleFunc("POST /api/bookings", s.createBooking)
-	m.HandleFunc("POST /api/bookings/{id}/pay", s.payBooking)
-	m.HandleFunc("POST /api/bookings/{id}/cancel", s.cancelBooking)
-
-	m.HandleFunc("POST /api/route", s.route)
-	m.HandleFunc("POST /api/trips", s.planTrip)
-	m.HandleFunc("GET /api/trips", s.listTrips)
-	m.HandleFunc("GET /api/trips/{id}", s.getTrip)
-	m.HandleFunc("POST /api/trips/{id}/pay", s.payTrip)
-	m.HandleFunc("POST /api/trips/{id}/cancel", s.cancelTrip)
-	m.HandleFunc("POST /api/trips/{id}/fault-next-stop", s.faultNextStop)
-
-	m.HandleFunc("POST /api/chargers/{id}/overheat", s.overheat)
-	m.HandleFunc("POST /api/chargers/{id}/cool", s.cool)
-	m.HandleFunc("GET /api/chargers/{id}/series", s.series)
 	m.HandleFunc("GET /api/live", s.live)
-	m.HandleFunc("GET /api/telemetry/partitions", s.partitions)
-	m.HandleFunc("GET /api/reports/daily", s.dailyReport)
+	m.HandleFunc("GET /api/drivers", op(s.drivers))
 
-	m.HandleFunc("GET /api/jobs", s.listJobs)
-	m.HandleFunc("GET /api/workflows", s.listWorkflows)
-	m.HandleFunc("POST /api/workflows/nightly", s.runNightly)
-	m.HandleFunc("GET /api/audit", s.audit)
-	m.HandleFunc("POST /api/lab/booking-race", s.lab)
+	m.HandleFunc("GET /api/bookings", user(s.listBookings))
+	m.HandleFunc("POST /api/bookings", user(s.createBooking))
+	m.HandleFunc("POST /api/bookings/{id}/cancel", user(s.cancelBooking))
 
-	m.Handle("GET /", http.FileServerFS(s.Static))
-	return logRequests(m)
+	m.HandleFunc("POST /api/route", user(heavy(s.route)))
+	m.HandleFunc("POST /api/trips", user(heavy(s.planTrip)))
+	m.HandleFunc("GET /api/trips", user(s.listTrips))
+	m.HandleFunc("GET /api/trips/{id}", user(s.getTrip))
+	m.HandleFunc("POST /api/trips/{id}/checkout", user(s.checkout))
+	m.HandleFunc("POST /api/trips/{id}/cancel", user(s.cancelTrip))
+	m.HandleFunc("POST /api/trips/{id}/fault-next-stop", op(s.faultNextStop))
+
+	m.HandleFunc("POST /api/chargers/{id}/overheat", op(s.overheat))
+	m.HandleFunc("POST /api/chargers/{id}/cool", op(s.cool))
+	m.HandleFunc("GET /api/chargers/{id}/series", user(s.series))
+	m.HandleFunc("GET /api/telemetry/partitions", op(s.partitions))
+	m.HandleFunc("GET /api/reports/daily", op(s.dailyReport))
+
+	m.HandleFunc("GET /api/jobs", op(s.listJobs))
+	m.HandleFunc("GET /api/workflows", op(s.listWorkflows))
+	m.HandleFunc("POST /api/workflows/nightly", op(heavy(s.runNightly)))
+	m.HandleFunc("GET /api/audit", op(s.audit))
+	m.HandleFunc("POST /api/lab/booking-race", op(heavy(s.lab)))
+
+	m.Handle("GET /", securityHeaders(http.FileServerFS(s.Static)))
+
+	// Session -> CSRF check -> per-client rate limit -> routes. The limiter
+	// runs after the session is loaded so logged-in users are limited per
+	// user rather than per shared office IP.
+	api := s.Auth.Middleware(s.APILimit.Middleware(s.clientKey, m))
+
+	root := http.NewServeMux()
+	root.HandleFunc("POST /api/webhooks/payments", s.webhook)
+	if s.Mock != nil {
+		s.Mock.Routes(root)
+	}
+	root.Handle("/", api)
+	return logRequests(root)
+}
+
+// clientKey is the rate-limit key: the user when logged in, else the IP.
+func (s *Server) clientKey(r *http.Request) string {
+	if u := auth.FromContext(r.Context()); u != nil {
+		return "u:" + strconv.Itoa(u.ID)
+	}
+	return "ip:" + ratelimit.ClientIP(r, s.TrustProxy)
+}
+
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -80,11 +159,12 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, booking.ErrSlotTaken), errors.Is(err, booking.ErrBadState),
 		errors.Is(err, booking.ErrChargerUnusable):
 		code = http.StatusConflict
-	case errors.Is(err, booking.ErrNotFound), errors.Is(err, trip.ErrNotFound), errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, booking.ErrNotFound), errors.Is(err, trip.ErrNotFound), errors.Is(err, pgx.ErrNoRows),
+		errors.Is(err, payments.ErrNotFound):
 		code = http.StatusNotFound
 	case errors.Is(err, planner.ErrUnreachable), errors.Is(err, roadgraph.ErrNoPath):
 		code = http.StatusUnprocessableEntity
-	case errors.Is(err, errBadRequest), errors.Is(err, booking.ErrBadSlot):
+	case errors.Is(err, errBadRequest), errors.Is(err, booking.ErrBadSlot), errors.Is(err, payments.ErrNothingToPay):
 		code = http.StatusBadRequest
 	}
 	if code == http.StatusInternalServerError {
@@ -119,13 +199,15 @@ func qInt(r *http.Request, k string, def int) int {
 	return def
 }
 
-// actor is who the audit log records. A real app would take it from auth.
+// actor is who the audit log records: the logged-in user.
 func actor(r *http.Request) string {
-	if a := r.Header.Get("X-Actor"); a != "" {
-		return "api:" + a
+	if u := auth.FromContext(r.Context()); u != nil {
+		return u.Actor()
 	}
-	return "api:anonymous"
+	return "anonymous"
 }
+
+func me(r *http.Request) *auth.User { return auth.FromContext(r.Context()) }
 
 func logRequests(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -255,8 +337,12 @@ func (s *Server) drivers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listBookings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	driverID := qInt(r, "driver_id", 0)
+	if !me(r).IsOperator() {
+		driverID = me(r).ID // drivers only ever see their own bookings
+	}
 	out, err := s.App.Bookings.List(r.Context(), booking.Filter{
-		DriverID: qInt(r, "driver_id", 0), ChargerID: qInt(r, "charger_id", 0),
+		DriverID: driverID, ChargerID: qInt(r, "charger_id", 0),
 		TripID: int64(qInt(r, "trip_id", 0)), Live: q.Get("live") == "true", Limit: qInt(r, "limit", 100),
 	})
 	if err != nil {
@@ -272,6 +358,13 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if !me(r).IsOperator() || req.DriverID == 0 {
+		req.DriverID = me(r).ID
+	}
+	if req.TripID != nil && !me(r).IsOperator() {
+		fail(w, errors.Join(errBadRequest, errors.New("trip bookings are made by planning a trip")))
+		return
+	}
 	b, err := s.App.Bookings.Create(r.Context(), actor(r), req)
 	if err != nil {
 		fail(w, err)
@@ -280,24 +373,14 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, b)
 }
 
-func (s *Server) payBooking(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	b, err := s.App.Bookings.Pay(r.Context(), actor(r), id)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, b)
-}
-
 func (s *Server) cancelBooking(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
 		fail(w, err)
+		return
+	}
+	if bk, err := s.App.Bookings.Get(r.Context(), id); err != nil || (bk.DriverID != me(r).ID && !me(r).IsOperator()) {
+		fail(w, booking.ErrNotFound)
 		return
 	}
 	b, err := s.App.Bookings.Cancel(r.Context(), actor(r), id, "cancelled by driver")
@@ -347,6 +430,9 @@ func (s *Server) planTrip(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if !me(r).IsOperator() || req.DriverID == 0 {
+		req.DriverID = me(r).ID // drivers plan for themselves only
+	}
 	t, plan, err := s.App.Trips.PlanAndBook(r.Context(), actor(r), req)
 	if err != nil {
 		fail(w, err)
@@ -365,7 +451,11 @@ func (s *Server) planTrip(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listTrips(w http.ResponseWriter, r *http.Request) {
-	out, err := s.App.Trips.List(r.Context(), qInt(r, "limit", 20))
+	driverID := me(r).ID
+	if me(r).IsOperator() {
+		driverID = 0 // operators see everyone's trips
+	}
+	out, err := s.App.Trips.List(r.Context(), driverID, qInt(r, "limit", 20))
 	if err != nil {
 		fail(w, err)
 		return
@@ -379,31 +469,22 @@ func (s *Server) getTrip(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	t, err := s.App.Trips.Get(r.Context(), id)
+	t, err := s.ownTrip(r, id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	t.Payments, _ = s.Payments.ForTrip(r.Context(), id)
 	writeJSON(w, 200, t)
-}
-
-func (s *Server) payTrip(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	n, err := s.App.Trips.PayAll(r.Context(), actor(r), id)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]int64{"confirmed": n})
 }
 
 func (s *Server) cancelTrip(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	if _, err := s.ownTrip(r, id); err != nil {
 		fail(w, err)
 		return
 	}

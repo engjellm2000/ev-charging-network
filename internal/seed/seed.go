@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"evcharge/internal/auth"
 	"evcharge/internal/db"
 	"evcharge/internal/osm"
 	"evcharge/internal/roadgraph"
@@ -67,7 +71,11 @@ func LoadRegion(name string) (*Region, error) {
 // Seed wipes the app data and builds a fresh region: road graph, stations,
 // chargers, drivers, and background bookings from other drivers, so
 // availability matters when planning.
-func Seed(ctx context.Context, pool *pgxpool.Pool, mapName string) error {
+//
+// Every demo account gets a fresh random password. If credFile is set, the
+// passwords are written there (it is git-ignored); otherwise nobody can log
+// in until a password is set, which is what the tests want.
+func Seed(ctx context.Context, pool *pgxpool.Pool, mapName, credFile string) error {
 	reg, err := LoadRegion(mapName)
 	if err != nil {
 		return err
@@ -80,7 +88,7 @@ func Seed(ctx context.Context, pool *pgxpool.Pool, mapName string) error {
 		}
 		if _, err := tx.Exec(ctx, `TRUNCATE bookings, trips, chargers, stations, drivers, audit_log,
 			jobs, workflow_runs, schedules, booking_lab, readings_minute, readings_hour, daily_report,
-			rollup_watermarks, road_map RESTART IDENTITY CASCADE`); err != nil {
+			rollup_watermarks, road_map, payments, webhook_events, sessions RESTART IDENTITY CASCADE`); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `TRUNCATE readings`); err != nil {
@@ -138,19 +146,42 @@ func Seed(ctx context.Context, pool *pgxpool.Pool, mapName string) error {
 		}
 
 		drivers := []struct {
-			name, email string
-			kwh, eff    float64
+			name, email, role string
+			kwh, eff          float64
+			login             bool
 		}{
-			{"Ava (city hatchback)", "ava@example.test", 40, 0.15},
-			{"Ben (family saloon)", "ben@example.test", 75, 0.18},
-			{"Cy (big SUV)", "cy@example.test", 95, 0.24},
-			{"Fleet (other drivers)", "fleet@example.test", 60, 0.18},
+			{"Ava (city hatchback)", "ava@example.test", "driver", 40, 0.15, true},
+			{"Ben (family saloon)", "ben@example.test", "driver", 75, 0.18, true},
+			{"Cy (big SUV)", "cy@example.test", "driver", 95, 0.24, true},
+			{"Fleet (other drivers)", "fleet@example.test", "driver", 60, 0.18, false},
+			{"Olivia (network operator)", "ops@example.test", "operator", 60, 0.17, true},
 		}
+		var creds strings.Builder
+		creds.WriteString("# Demo logins created by `evcharge seed`. Local development only; regenerated on every seed.\n")
 		for _, d := range drivers {
-			if _, err := tx.Exec(ctx, `INSERT INTO drivers (name, email, battery_kwh, kwh_per_km) VALUES ($1, $2, $3, $4)`,
-				d.name, d.email, d.kwh, d.eff); err != nil {
+			var hash *string
+			if d.login && credFile != "" {
+				pw := auth.RandomToken(12)
+				h, err := auth.HashPassword(pw)
+				if err != nil {
+					return err
+				}
+				hash = &h
+				fmt.Fprintf(&creds, "%-22s %-9s %s\n", d.email, d.role, pw)
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO drivers (name, email, battery_kwh, kwh_per_km, role, password_hash)
+				VALUES ($1, $2, $3, $4, $5, $6)`, d.name, d.email, d.kwh, d.eff, d.role, hash); err != nil {
 				return err
 			}
+		}
+		if credFile != "" {
+			if err := os.MkdirAll(filepath.Dir(credFile), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(credFile, []byte(creds.String()), 0o600); err != nil {
+				return err
+			}
+			fmt.Printf("demo logins written to %s\n", credFile)
 		}
 
 		// Background demand: "fleet" bookings over the next 8 hours, about

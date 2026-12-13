@@ -13,8 +13,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"evcharge/internal/auth"
 	"evcharge/internal/booking"
 	"evcharge/internal/jobs"
+	"evcharge/internal/payments"
 	"evcharge/internal/roadgraph"
 	"evcharge/internal/telemetry"
 	"evcharge/internal/trip"
@@ -43,6 +45,8 @@ type App struct {
 	Partitions *telemetry.Partitions
 	Workers    *jobs.Pool
 	Scheduler  *jobs.Scheduler
+	Payments   *payments.Service
+	Auth       *auth.Store
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, workers int) (*App, error) {
@@ -60,6 +64,8 @@ func New(ctx context.Context, pool *pgxpool.Pool, workers int) (*App, error) {
 	a.Live = telemetry.NewLive(300, 15)
 	a.Ingestor = telemetry.NewIngestor(pool, a.Live, a.Partitions)
 	a.Simulator = telemetry.NewSimulator(pool, a.Ingestor.In)
+	a.Payments = &payments.Service{DB: pool}
+	a.Auth = &auth.Store{DB: pool}
 	a.Workers = jobs.NewPool(pool, workers)
 	a.registerHandlers()
 	a.Scheduler = &jobs.Scheduler{DB: pool, Specs: a.periodic()}
@@ -208,7 +214,20 @@ func (a *App) registerHandlers() {
 	w.Handle(JobPruneJobs, func(ctx context.Context, j *jobs.Job) error {
 		_, err := a.DB.Exec(ctx, `DELETE FROM jobs WHERE status IN ('succeeded','skipped')
 		                          AND finished_at < now() - interval '7 days' AND workflow_id IS NULL`)
+		if err != nil {
+			return err
+		}
+		_, err = a.Auth.PruneExpired(ctx)
 		return err
+	})
+	w.Handle(payments.JobProcessEvent, func(ctx context.Context, j *jobs.Job) error {
+		var p struct {
+			EventID string `json:"event_id"`
+		}
+		if err := j.Decode(&p); err != nil {
+			return jobs.Permanent(err)
+		}
+		return a.Payments.ProcessEvent(ctx, p.EventID)
 	})
 }
 
@@ -227,7 +246,7 @@ func NightlyTasks(day time.Time) []jobs.Task {
 		{Name: "report", Kind: JobDailyReport, After: []string{"hour"},
 			Payload: map[string]string{"day": day.Format("2006-01-02")}},
 		{Name: "retention", Kind: JobDropPartitions, After: []string{"minute"}},
-		{Name: "prune_jobs", Kind: JobPruneJobs},
+		{Name: "prune_jobs", Kind: JobPruneJobs}, // also removes expired sessions
 	}
 }
 

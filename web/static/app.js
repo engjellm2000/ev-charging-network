@@ -13,13 +13,15 @@ function svg(tag, attrs = {}, parent) {
   if (parent) parent.appendChild(el);
   return el;
 }
+// api calls the JSON API. Writes carry the session's CSRF token; a 401
+// means the session ended, so the sign-in form comes back.
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { "Content-Type": "application/json", "X-Actor": "dashboard", ...(opts.headers || {}) },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (S.me) headers["X-CSRF-Token"] = S.me.csrf_token;
+  const res = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && S.me && path !== "/api/login") signedOut();
+  if (res.status === 429) throw new Error(`Too many requests. Try again in ${res.headers.get("Retry-After") || "a few"} seconds.`);
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
   return data;
 }
@@ -31,6 +33,7 @@ function say(text, kind = "") {
 
 // ---------- state ----------
 const S = {
+  me: null,
   nodes: [], stations: [], telemetry: new Map(), drivers: [],
   origin: null, dest: null, trip: null, tripTimer: null,
   selCharger: null, chartTimer: null, layers: {},
@@ -169,7 +172,7 @@ function drawStations() {
     svg("circle", { class: "plug", cx: st.x, cy: st.y, r: 1.45 * k, "stroke-width": 0.4 * k,
       fill: hot ? "#C8243B" : allBusy ? "#6B5CA5" : "#0F7A6C" }, g);
     svg("text", { x: st.x + 2.8 * k, y: st.y + 0.7 * k, "stroke-width": 0.6 * k }, g).textContent = st.name;
-    const open = () => { S.selStation = st.id; switchTab("chargers"); renderStations(); drawStations();
+    const open = () => { if (!S.me) return; S.selStation = st.id; switchTab("chargers"); renderStations(); drawStations();
       document.getElementById("st-" + st.id)?.scrollIntoView({ block: "nearest" }); };
     g.addEventListener("click", open);
     g.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
@@ -206,7 +209,7 @@ function updateForm() {
 
 function planBody(dry) {
   return {
-    driver_id: +$("#driver").value, origin: S.origin, dest: S.dest,
+    driver_id: S.me.role === "operator" ? +$("#driver").value : S.me.id, origin: S.origin, dest: S.dest,
     start_soc: +$("#soc").value / 100, reserve_soc: +$("#reserve").value / 100, dry_run: dry,
   };
 }
@@ -301,7 +304,7 @@ function renderPlan(plan, trip) {
   const live = trip && ["planned", "replanning"].includes(trip.status);
   const actions = trip && live ? `<div class="actions">
       ${pending ? `<button class="primary" id="pay-btn">Pay for all stops</button>` : ""}
-      ${plan.stops.length ? `<button id="fault-btn" title="Makes the next stop's charger overheat in the simulator">Make next charger overheat</button>` : ""}
+      ${plan.stops.length && isOp() ? `<button id="fault-btn" title="Makes the next stop's charger overheat in the simulator">Make next charger overheat</button>` : ""}
       <button id="cancel-trip-btn">Cancel trip</button></div>` : "";
 
   $("#trip-out").innerHTML = `${head}
@@ -312,13 +315,18 @@ function renderPlan(plan, trip) {
       <div>${plan.states_visited}<small>planner states</small></div>
     </div>
     ${actions}
+    ${paymentsList(trip)}
     <ol class="itin">${items}</ol>`;
 
   if (trip) {
+    // Paying happens on the provider's checkout page. The bookings are only
+    // confirmed when the provider's signed webhook arrives, not on return.
     $("#pay-btn")?.addEventListener("click", async () => {
-      const r = await api(`/api/trips/${trip.id}/pay`, { method: "POST" });
-      say(`Paid. ${r.confirmed} bookings confirmed.`, "ok");
-      refreshTrip();
+      try {
+        const p = await api(`/api/trips/${trip.id}/checkout`, { method: "POST" });
+        say(`Opening checkout for ${euro(p.amount_cents)}…`);
+        window.location.href = p.checkout_url;
+      } catch (err) { say(err.message, "err"); }
     });
     $("#fault-btn")?.addEventListener("click", async () => {
       try {
@@ -334,6 +342,14 @@ function renderPlan(plan, trip) {
   }
 }
 
+const euro = (c) => "€" + (c / 100).toFixed(2);
+const isOp = () => S.me?.role === "operator";
+const payWords = { pending: "waiting for payment", succeeded: "paid", failed: "not paid", refund_due: "needs a refund" };
+function paymentsList(trip) {
+  if (!trip?.payments?.length) return "";
+  return `<ul class="payments">${trip.payments.map((p) => `<li class="${p.status}">Payment of ${euro(p.amount_cents)}: ${payWords[p.status] || p.status}${p.note ? `. ${esc(p.note)}` : ""}</li>`).join("")}</ul>`;
+}
+
 function showTrip(t) {
   S.trip = t;
   S.origin = t.origin; S.dest = t.dest;
@@ -347,7 +363,8 @@ async function refreshTrip() {
   if (!S.trip) return;
   try {
     const t = await api(`/api/trips/${S.trip.id}`);
-    const changed = t.revision !== S.trip.revision || t.status !== S.trip.status;
+    const paySig = (x) => (x.payments || []).map((p) => p.status).join() + x.bookings.map((b) => b.status).join();
+    const changed = t.revision !== S.trip.revision || t.status !== S.trip.status || paySig(t) !== paySig(S.trip);
     S.trip = t;
     if (changed) {
       say(t.status === "replanning" ? "A charger on your route failed. Re-planning…" : t.note || "", t.status === "failed" ? "err" : "ok");
@@ -438,10 +455,10 @@ async function loadChargerDetail() {
       <div>${tl?.temp_avg_30s.toFixed(1) ?? "–"} °C<small>average, last 30 s</small></div>
       <div>${energy.toFixed(1)} kWh<small>delivered, last 2 h</small></div>
     </div>
-    <div class="actions">
+    ${isOp() ? `<div class="actions">
       <button class="mini danger" id="heat-btn">Make it overheat</button>
       <button class="mini" id="cool-btn">Cool it down</button>
-    </div>
+    </div>` : ""}
     <div class="chart-key"><span class="ck-p"><b>Power</b> kW</span><span class="ck-t"><b>Temperature</b> °C, dashed line at 70</span></div>
     <p class="note" style="margin:6px 0 0">Last 10 minutes from the in-memory ring buffer</p>
     ${lineChart([{ points: live.map(([t, r]) => [t, r.power_kw]), cls: "p" }], { label: "power, last 10 minutes" })}
@@ -449,8 +466,8 @@ async function loadChargerDetail() {
     <p class="note" style="margin:6px 0 0">Last 2 hours from the per-minute rollup table</p>
     ${lineChart([{ points: roll.map(([t, p]) => [t, p.avg_power_kw]), cls: "p" }], { label: "power per minute, last 2 hours" })}
   </div>`;
-  $("#heat-btn").addEventListener("click", () => api(`/api/chargers/${id}/overheat`, { method: "POST" }));
-  $("#cool-btn").addEventListener("click", () => api(`/api/chargers/${id}/cool`, { method: "POST" }));
+  $("#heat-btn")?.addEventListener("click", () => api(`/api/chargers/${id}/overheat`, { method: "POST" }));
+  $("#cool-btn")?.addEventListener("click", () => api(`/api/chargers/${id}/cool`, { method: "POST" }));
 }
 
 // ---------- jobs ----------
@@ -518,15 +535,67 @@ function switchTab(name) {
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
+// ---------- account ----------
+function signedIn(me) {
+  S.me = me;
+  $("#signin").hidden = true;
+  $("#who").hidden = false; $("#tabs").hidden = false;
+  $("#who-name").textContent = me.name;
+  $("#who-role").textContent = isOp() ? "operator" : "";
+  document.querySelectorAll("[data-op]").forEach((el) => (el.hidden = !isOp()));
+  switchTab("trip");
+}
+function signedOut() {
+  S.me = null; S.trip = null;
+  stopTripPolling(); if (tabTimer) clearInterval(tabTimer);
+  $("#signin").hidden = false;
+  $("#who").hidden = true; $("#tabs").hidden = true;
+  document.querySelectorAll(".tab").forEach((t) => (t.hidden = true));
+  $("#trip-out").innerHTML = ""; say("");
+  drawRoute([]);
+}
+async function afterSignIn() {
+  if (isOp()) {
+    S.drivers = await api("/api/drivers");
+    $("#driver").innerHTML = S.drivers.filter((d) => !d.email.startsWith("fleet"))
+      .map((d) => `<option value="${d.id}">${esc(d.name)}, ${d.battery_kwh} kWh, about ${Math.round(d.battery_kwh / d.kwh_per_km)} km range</option>`).join("");
+  }
+  await loadTrips();
+  updateForm();
+  // Back from the payment provider's checkout page.
+  const q = new URLSearchParams(location.search);
+  if (q.get("trip")) {
+    history.replaceState(null, "", location.pathname);
+    try {
+      showTrip(await api(`/api/trips/${q.get("trip")}`));
+      say(q.get("checkout") === "succeeded"
+        ? "Payment sent. Your stops are confirmed as soon as the payment provider tells us, usually within a few seconds."
+        : "Payment was declined. Your stops stay held until the 10-minute payment window ends.", q.get("checkout") === "succeeded" ? "ok" : "err");
+    } catch (err) { say(err.message, "err"); }
+  }
+}
+$("#signin-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#si-msg").textContent = "";
+  try {
+    const me = await api("/api/login", { method: "POST", body: { email: $("#si-email").value, password: $("#si-password").value } });
+    $("#si-password").value = "";
+    signedIn(me);
+    afterSignIn();
+  } catch (err) { $("#si-msg").textContent = err.message; }
+});
+$("#logout-btn").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST" }).catch(() => {});
+  signedOut();
+});
+
 // ---------- boot ----------
 (async function boot() {
   await drawMap();
-  S.drivers = await api("/api/drivers");
-  $("#driver").innerHTML = S.drivers.filter((d) => !d.email.startsWith("fleet"))
-    .map((d) => `<option value="${d.id}">${esc(d.name)}, ${d.battery_kwh} kWh, about ${Math.round(d.battery_kwh / d.kwh_per_km)} km range</option>`).join("");
   S.stations = await api("/api/stations");
   drawStations();
   startLive();
-  loadTrips();
   updateForm();
+  const me = await fetch("/api/me").then((r) => (r.ok ? r.json() : null));
+  if (me) { signedIn(me); afterSignIn(); } else signedOut();
 })();

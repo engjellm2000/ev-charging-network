@@ -55,9 +55,6 @@ func TestPlanAndBookBooksEveryStop(t *testing.T) {
 			t.Fatalf("booking %d %+v doesn't match stop %+v", i, b, st)
 		}
 	}
-	if n, _ := s.PayAll(ctx, "test", tr.ID); n != int64(len(plan.Stops)) {
-		t.Fatalf("paid %d", n)
-	}
 }
 
 // If any stop can't be booked, nothing is: no trip row, no bookings, no

@@ -44,7 +44,10 @@ go build -o bin/evcharge.exe ./cmd/evcharge
 ./bin/evcharge.exe serve
 ```
 
-Then open http://127.0.0.1:8080. The database URL defaults to
+`seed` gives every demo account a new random password and writes them to
+`data/demo-credentials.txt` (ignored by git). There are three drivers (Ava,
+Ben, Cy) and an operator account. Then open http://127.0.0.1:8080 and sign
+in. The database URL defaults to
 `postgres://ev:ev@127.0.0.1:5433/ev` and can be overridden with `DATABASE_URL`.
 
 Map data © OpenStreetMap contributors, available under the ODbL.
@@ -54,11 +57,16 @@ Overpass API into `data/osm-raw/` (ignored by git), then run
 `evcharge import-osm -in roads.json,places.json -out internal/osm/maps/<name>.json -name <Name>`
 and rebuild.
 
-To see the main flow: click two far-apart points on the map (for example
-the far north and the far south), choose Ava (the
-small battery), keep 35% charge, then click **Plan and book stops**. Next click
-**Make next charger overheat**. Within about 40 seconds the charger turns red,
-its booking is cancelled, and the trip moves to revision 2 with a different
+To see the main flow, sign in as Ava (the small battery). Click two
+far-apart points on the map, for example the far north and the far south.
+Keep 35% charge and click **Plan and book stops**. Then click **Pay for all
+stops**, which opens the MockPay test checkout, and pay there. Back on the
+map the booking turns confirmed a moment later, when the signed webhook
+arrives.
+
+To see a re-plan, sign in as the operator. Plan a trip and click **Make next
+charger overheat**. Within about 40 seconds the charger turns red, its
+booking is cancelled, and the trip moves to revision 2 with a different
 stop. The Jobs and Audit tabs show each step.
 
 Other commands:
@@ -69,6 +77,14 @@ Other commands:
 
 ```powershell
 go test ./...
+```
+
+```powershell
+./bin/evcharge.exe migrate status
+```
+
+```powershell
+./bin/evcharge.exe migrate down -steps 1
 ```
 
 The tests use separate databases (`ev_test_<package>`) and never touch your dev data.
@@ -217,11 +233,91 @@ partitions ─▶ minute ─▶ hour ─▶ report
   plan as the next revision. If no route works, the trip is marked failed
   with a reason.
 
+## 6. Hardening
+
+### Migrations up and down
+
+Each migration is a pair, `NNNN_name.up.sql` and `NNNN_name.down.sql`, and
+the runner refuses one without the other. Every step runs in its own
+transaction under an advisory lock, so two instances can't migrate at once.
+`migrate down -steps N` undoes the newest N. `TestMigrationsRoundTrip`
+applies everything, undoes everything, checks that no table is left behind,
+then applies it all again.
+
+### Login and access
+
+`internal/auth`
+
+* **Passwords:** stored as bcrypt hashes (`golang.org/x/crypto`). A wrong
+  email is checked against a dummy hash, so it takes as long as a wrong
+  password and response time doesn't reveal which accounts exist.
+* **Sessions:** a random 32-byte token in an `HttpOnly`, `SameSite=Lax`
+  cookie. The `sessions` table stores only its SHA-256, so a copy of the
+  table can't be used to log in. Sessions last 12 hours, and the nightly
+  prune job removes expired ones.
+* **CSRF:** each session has its own token, which the page reads from
+  `/api/me` and sends back as `X-CSRF-Token` on every write. Another site
+  can make the browser send the cookie, but it can't read the token.
+* **Roles:** drivers see and change only their own trips and bookings.
+  Someone else's trip answers 404, the same as a missing one. Operators can
+  also inject faults, run the lab and the nightly chain, and read jobs and
+  the audit log. The map, stations and live feed stay public.
+* **Audit:** the actor is the signed-in user (`user:3`), or
+  `webhook:payments` for changes made by a payment.
+
+### Rate limits
+
+`internal/ratelimit` is a token bucket per key: it holds a burst of tokens
+and refills at a steady rate.
+
+| What | Key | Limit |
+|---|---|---|
+| Every API call | user, or IP when signed out | 20/s, bursts of 60 |
+| Login | IP | 10/min |
+| Login | email | 5/min (stops one account being guessed from many IPs) |
+| Planning, lab, nightly chain | user | 30/min, bursts of 10 |
+
+Over the limit the answer is `429` with `Retry-After`. `X-Forwarded-For` is
+ignored unless you pass `-trust-proxy`, since any client could set it. The
+buckets live in memory, so each instance counts on its own.
+
+### Payments and webhooks
+
+`internal/payments`
+
+1. **Checkout:** prices the trip's unpaid bookings (€0.45 per kWh plus €1
+   per stop). It records a pending payment with the exact booking ids it
+   covers, then sends the driver to the provider's checkout page.
+2. **Webhook:** the provider posts a signed event to
+   `/api/webhooks/payments`. The header is
+   `Payment-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "t.body")>`.
+   * The signature is compared in constant time.
+   * The timestamp must be within 5 minutes, so a captured request can't be
+     replayed later.
+   * Several `v1` values are allowed, so the secret can be rotated.
+3. **Store once:** the event goes into `webhook_events`, keyed by its id,
+   together with a job, in one transaction. A second delivery of the same
+   event changes nothing.
+4. **Apply:** the job confirms the covered bookings that are still pending.
+   * If the amount doesn't match, or some bookings expired before the money
+     arrived, the payment is marked `refund_due` with a note. The money is
+     never kept quietly.
+   * The redirect back from checkout is never treated as proof of payment.
+
+`serve` runs **MockPay**, a stand-in provider with a checkout page. It
+signs its webhooks with the shared secret and delivers every event twice
+on purpose. In production, run with `-mock-payments=false` and set
+`PAYMENT_WEBHOOK_SECRET` and `PAYMENT_CHECKOUT_URL` to the real provider's
+values.
+
 ## Layout
 
 ```
-cmd/evcharge          migrate | seed | serve | lab
-internal/db           pool, embedded migrations, error codes
+cmd/evcharge          migrate [up|down|status] | seed | serve | lab | import-osm
+internal/db           pool, embedded up/down migrations, error codes
+internal/auth         passwords, sessions, CSRF, roles
+internal/ratelimit    token-bucket limiter and middleware
+internal/payments     checkout, webhook signatures, payment events, MockPay
 internal/booking      booking service, isolation lab
 internal/telemetry    ring buffers, simulator, ingest, partitions, rollups
 internal/jobs         queue, workers, scheduler, DAG
@@ -237,7 +333,8 @@ web/static            dashboard (plain JS + SVG, embedded in the binary)
 
 ## Shortcuts taken on purpose
 
-* No authentication. The audit actor comes from an `X-Actor` header.
-* Payment is a button. There's no payment provider.
+* The payment provider is simulated (MockPay). Refunds are flagged
+  (`refund_due`) but not sent anywhere.
+* Rate limits are per process, not shared between instances.
+* There's no sign-up or password reset; accounts come from `seed`.
 * The car's position is estimated from its plan, not from GPS.
-* Migrations only go forward.
