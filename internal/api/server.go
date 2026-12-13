@@ -4,13 +4,17 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/http/pprof"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +23,8 @@ import (
 	"evcharge/internal/auth"
 	"evcharge/internal/booking"
 	"evcharge/internal/jobs"
+	"evcharge/internal/logx"
+	"evcharge/internal/metrics"
 	"evcharge/internal/payments"
 	"evcharge/internal/planner"
 	"evcharge/internal/ratelimit"
@@ -34,8 +40,12 @@ type Server struct {
 	Payments      *payments.Service
 	Mock          *payments.MockProvider // nil unless -mock-payments
 	WebhookSecret []byte
-	SecureCookies bool // set the cookie's Secure flag (behind HTTPS)
-	TrustProxy    bool // trust X-Forwarded-For for client IPs
+	SecureCookies bool   // set the cookie's Secure flag (behind HTTPS)
+	TrustProxy    bool   // trust X-Forwarded-For for client IPs
+	MetricsToken  string // bearer token for /metrics on the public listener; empty = not served there
+
+	stop shutdown
+	feed liveFeed
 
 	// Rate limits. Created by Routes if nil.
 	APILimit     *ratelimit.Limiter // every API call, per user or IP
@@ -55,16 +65,16 @@ type Server struct {
 // checkout pages belong to the (pretend) provider, not to our API.
 func (s *Server) Routes() http.Handler {
 	if s.APILimit == nil {
-		s.APILimit = ratelimit.New(20, 60) // 20 req/s sustained, bursts of 60
+		s.APILimit = ratelimit.New(20, 60).Named("api") // 20 req/s sustained, bursts of 60
 	}
 	if s.LoginIPLimit == nil {
-		s.LoginIPLimit = ratelimit.PerMinute(10, 10)
+		s.LoginIPLimit = ratelimit.PerMinute(10, 10).Named("login_ip")
 	}
 	if s.LoginIDLimit == nil {
-		s.LoginIDLimit = ratelimit.PerMinute(5, 5)
+		s.LoginIDLimit = ratelimit.PerMinute(5, 5).Named("login_email")
 	}
 	if s.HeavyLimit == nil {
-		s.HeavyLimit = ratelimit.PerMinute(30, 10)
+		s.HeavyLimit = ratelimit.PerMinute(30, 10).Named("heavy")
 	}
 	user, op := auth.RequireUser, auth.RequireOperator
 	heavy := func(h http.HandlerFunc) http.HandlerFunc {
@@ -78,53 +88,62 @@ func (s *Server) Routes() http.Handler {
 	}
 
 	m := http.NewServeMux()
-	m.HandleFunc("POST /api/login", s.login)
-	m.HandleFunc("POST /api/logout", s.logout)
-	m.HandleFunc("GET /api/me", s.me)
+	handle(m, "POST /api/login", s.login)
+	handle(m, "POST /api/logout", s.logout)
+	handle(m, "GET /api/me", s.me)
 
-	m.HandleFunc("GET /api/graph", s.graph)
-	m.HandleFunc("GET /api/stations", s.stations)
-	m.HandleFunc("GET /api/live", s.live)
-	m.HandleFunc("GET /api/drivers", op(s.drivers))
+	handle(m, "GET /api/graph", s.graph)
+	handle(m, "GET /api/stations", s.stations)
+	handle(m, "GET /api/live", s.live)
+	handle(m, "GET /api/drivers", op(s.drivers))
 
-	m.HandleFunc("GET /api/bookings", user(s.listBookings))
-	m.HandleFunc("POST /api/bookings", user(s.createBooking))
-	m.HandleFunc("POST /api/bookings/{id}/cancel", user(s.cancelBooking))
+	handle(m, "GET /api/bookings", user(s.listBookings))
+	handle(m, "POST /api/bookings", user(s.createBooking))
+	handle(m, "POST /api/bookings/{id}/cancel", user(s.cancelBooking))
 
-	m.HandleFunc("POST /api/route", user(heavy(s.route)))
-	m.HandleFunc("POST /api/trips", user(heavy(s.planTrip)))
-	m.HandleFunc("GET /api/trips", user(s.listTrips))
-	m.HandleFunc("GET /api/trips/{id}", user(s.getTrip))
-	m.HandleFunc("POST /api/trips/{id}/checkout", user(s.checkout))
-	m.HandleFunc("POST /api/trips/{id}/cancel", user(s.cancelTrip))
-	m.HandleFunc("POST /api/trips/{id}/fault-next-stop", op(s.faultNextStop))
+	handle(m, "POST /api/route", user(heavy(s.route)))
+	handle(m, "POST /api/trips", user(heavy(s.planTrip)))
+	handle(m, "GET /api/trips", user(s.listTrips))
+	handle(m, "GET /api/trips/{id}", user(s.getTrip))
+	handle(m, "POST /api/trips/{id}/checkout", user(s.checkout))
+	handle(m, "POST /api/trips/{id}/cancel", user(s.cancelTrip))
+	handle(m, "POST /api/trips/{id}/fault-next-stop", op(s.faultNextStop))
 
-	m.HandleFunc("POST /api/chargers/{id}/overheat", op(s.overheat))
-	m.HandleFunc("POST /api/chargers/{id}/cool", op(s.cool))
-	m.HandleFunc("GET /api/chargers/{id}/series", user(s.series))
-	m.HandleFunc("GET /api/telemetry/partitions", op(s.partitions))
-	m.HandleFunc("GET /api/reports/daily", op(s.dailyReport))
+	handle(m, "POST /api/chargers/{id}/overheat", op(s.overheat))
+	handle(m, "POST /api/chargers/{id}/cool", op(s.cool))
+	handle(m, "GET /api/chargers/{id}/series", user(s.series))
+	handle(m, "GET /api/telemetry/partitions", op(s.partitions))
+	handle(m, "GET /api/reports/daily", op(s.dailyReport))
 
-	m.HandleFunc("GET /api/jobs", op(s.listJobs))
-	m.HandleFunc("GET /api/workflows", op(s.listWorkflows))
-	m.HandleFunc("POST /api/workflows/nightly", op(heavy(s.runNightly)))
-	m.HandleFunc("GET /api/audit", op(s.audit))
-	m.HandleFunc("POST /api/lab/booking-race", op(heavy(s.lab)))
+	handle(m, "GET /api/jobs", op(s.listJobs))
+	handle(m, "GET /api/workflows", op(s.listWorkflows))
+	handle(m, "POST /api/workflows/nightly", op(heavy(s.runNightly)))
+	handle(m, "GET /api/audit", op(s.audit))
+	handle(m, "GET /api/ops/health", op(s.opsHealth))
+	handle(m, "POST /api/lab/booking-race", op(heavy(s.lab)))
 
-	m.Handle("GET /", securityHeaders(http.FileServerFS(s.Static)))
+	handle(m, "GET /", securityHeaders(http.FileServerFS(s.Static)).ServeHTTP)
 
 	// Session -> CSRF check -> per-client rate limit -> routes. The limiter
 	// runs after the session is loaded so logged-in users are limited per
 	// user rather than per shared office IP.
 	api := s.Auth.Middleware(s.APILimit.Middleware(s.clientKey, m))
 
+	s.stop.ch = make(chan struct{})
 	root := http.NewServeMux()
-	root.HandleFunc("POST /api/webhooks/payments", s.webhook)
+	handle(root, "GET /healthz", s.healthz)
+	handle(root, "GET /readyz", s.readyz)
+	handle(root, "POST /api/webhooks/payments", s.webhook)
+	if s.MetricsToken != "" {
+		// On the public listener only with a bearer token. Without one, use
+		// the separate -ops-addr listener (OpsHandler).
+		handle(root, "GET /metrics", s.guardOps(metrics.Default.Handler().ServeHTTP))
+	}
 	if s.Mock != nil {
 		s.Mock.Routes(root)
 	}
 	root.Handle("/", api)
-	return logRequests(root)
+	return s.logRequests(root)
 }
 
 // clientKey is the rate-limit key: the user when logged in, else the IP.
@@ -167,10 +186,16 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, errBadRequest), errors.Is(err, booking.ErrBadSlot), errors.Is(err, payments.ErrNothingToPay):
 		code = http.StatusBadRequest
 	}
-	if code == http.StatusInternalServerError {
+	body := map[string]string{"error": err.Error()}
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.err = err // the access log line reports it, with the request ID
+		if code == http.StatusInternalServerError {
+			body = map[string]string{"error": "internal error", "request_id": rec.id}
+		}
+	} else if code == http.StatusInternalServerError {
 		slog.Error("request failed", "err", err)
 	}
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	writeJSON(w, code, body)
 }
 
 var errBadRequest = errors.New("bad request")
@@ -209,14 +234,110 @@ func actor(r *http.Request) string {
 
 func me(r *http.Request) *auth.User { return auth.FromContext(r.Context()) }
 
-func logRequests(h http.Handler) http.Handler {
+type routeKey struct{}
+
+// handle registers h and records which pattern matched, so metrics and logs
+// can group requests by route ("GET /api/trips/{id}") rather than by raw
+// path, which would make a new series for every id.
+func handle(m *http.ServeMux, pattern string, h http.HandlerFunc) {
+	m.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		if p, _ := r.Context().Value(routeKey{}).(*string); p != nil {
+			*p = pattern
+		}
+		h(w, r)
+	})
+}
+
+// statusRecorder remembers the response code. It passes Flush through so
+// the server-sent-events feed still streams.
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+	id   string // request ID
+	err  error  // set by fail()
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.code = code; s.ResponseWriter.WriteHeader(code) }
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+var (
+	metricRequests = metrics.NewCounter("evcharge_http_requests_total", "HTTP requests by route and status code.", "route", "code")
+	metricLatency  = metrics.NewHistogram("evcharge_http_request_seconds", "HTTP request latency by route.", metrics.DefBuckets, "route")
+)
+
+var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// logRequests gives every request an ID (echoed in X-Request-ID and put
+// in the context for log lines), records metrics by route, and writes one
+// access log line per write, error, or slow request.
+func (s *Server) logRequests(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		h.ServeHTTP(w, r)
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/live" && r.Method != http.MethodGet {
-			slog.Info("http", "method", r.Method, "path", r.URL.Path, "took", time.Since(start).Round(time.Millisecond))
+		id := r.Header.Get("X-Request-ID")
+		if !s.TrustProxy || !validRequestID.MatchString(id) {
+			id = auth.RandomToken(9)
+		}
+		w.Header().Set("X-Request-ID", id)
+		route := "unmatched"
+		ctx := logx.WithRequestID(context.WithValue(r.Context(), routeKey{}, &route), id)
+		r = r.WithContext(ctx)
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK, id: id}
+		h.ServeHTTP(rec, r)
+		took := time.Since(start)
+		metricRequests.Inc(route, strconv.Itoa(rec.code))
+		if route == "GET /api/live" {
+			return // a stream, not a request/response
+		}
+		metricLatency.Observe(took.Seconds(), route)
+		attrs := []any{"method", r.Method, "route", route, "path", r.URL.Path, "code", rec.code,
+			"took", took.Round(time.Millisecond)}
+		if u := auth.FromContext(r.Context()); u != nil {
+			attrs = append(attrs, "user", u.ID)
+		}
+		switch {
+		case rec.code >= 500:
+			slog.ErrorContext(ctx, "http", append(attrs, "err", rec.err)...)
+		case took > time.Second:
+			slog.WarnContext(ctx, "http slow", attrs...)
+		case r.Method != http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/"):
+			if rec.err != nil {
+				attrs = append(attrs, "err", rec.err)
+			}
+			slog.InfoContext(ctx, "http", attrs...)
 		}
 	})
+}
+
+// guardOps requires METRICS_TOKEN as a bearer token. It never trusts the
+// peer address: behind a reverse proxy on the same host every request
+// would look like it came from localhost.
+func (s *Server) guardOps(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if s.MetricsToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.MetricsToken)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "metrics token required"})
+			return
+		}
+		h(w, r)
+	}
+}
+
+// OpsHandler serves /metrics and Go's profiler with no authentication. It
+// is meant for a separate listener bound to a private address (-ops-addr),
+// never for the public one.
+func (s *Server) OpsHandler() http.Handler {
+	m := http.NewServeMux()
+	m.Handle("GET /metrics", metrics.Default.Handler())
+	m.HandleFunc("GET /debug/pprof/", pprof.Index)
+	m.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	m.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	m.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	return m
 }
 
 // --- network ---------------------------------------------------------------
@@ -361,9 +482,11 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 	if !me(r).IsOperator() || req.DriverID == 0 {
 		req.DriverID = me(r).ID
 	}
-	if req.TripID != nil && !me(r).IsOperator() {
-		fail(w, errors.Join(errBadRequest, errors.New("trip bookings are made by planning a trip")))
-		return
+	if !me(r).IsOperator() {
+		if err := s.checkDriverBooking(r.Context(), me(r).ID, req); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	b, err := s.App.Bookings.Create(r.Context(), actor(r), req)
 	if err != nil {
@@ -371,6 +494,40 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 201, b)
+}
+
+// Limits on bookings a driver makes directly (outside a trip). Without
+// them one account could hold every charger for days: the bookings expire
+// after the payment window, and could simply be made again.
+const (
+	maxDirectSlot    = 2 * time.Hour
+	maxDirectAhead   = 24 * time.Hour
+	maxDirectUnpaid  = 2
+	directStartGrace = 5 * time.Minute
+)
+
+func (s *Server) checkDriverBooking(ctx context.Context, driverID int, req booking.Request) error {
+	bad := func(msg string) error { return errors.Join(errBadRequest, errors.New(msg)) }
+	now := time.Now()
+	switch {
+	case req.TripID != nil:
+		return bad("trip bookings are made by planning a trip")
+	case req.End.Sub(req.Start) > maxDirectSlot:
+		return bad("a booking can be at most 2 hours long")
+	case req.Start.Before(now.Add(-directStartGrace)):
+		return bad("a booking can't start in the past")
+	case req.Start.After(now.Add(maxDirectAhead)):
+		return bad("a booking can start at most 24 hours ahead")
+	}
+	var unpaid int
+	if err := s.App.DB.QueryRow(ctx, `SELECT count(*) FROM bookings
+		WHERE driver_id = $1 AND trip_id IS NULL AND status = 'pending_payment'`, driverID).Scan(&unpaid); err != nil {
+		return err
+	}
+	if unpaid >= maxDirectUnpaid {
+		return bad("you already have 2 unpaid bookings; wait for them to expire or cancel one")
+	}
+	return nil
 }
 
 func (s *Server) cancelBooking(w http.ResponseWriter, r *http.Request) {
@@ -564,6 +721,56 @@ func (s *Server) series(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"live": s.App.Live.Series(int(id)), "rollup": pts, "res": res})
 }
 
+// liveFeed shares one station snapshot between every open live stream, so
+// the database sees one query per tick however many dashboards are open,
+// and caps how many streams one address can hold open.
+type liveFeed struct {
+	mu      sync.Mutex
+	at      time.Time
+	data    []stationView
+	streams map[string]int
+}
+
+const maxStreamsPerIP = 4
+
+func (f *liveFeed) join(ip string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.streams == nil {
+		f.streams = map[string]int{}
+	}
+	if f.streams[ip] >= maxStreamsPerIP {
+		return false
+	}
+	f.streams[ip]++
+	return true
+}
+
+func (f *liveFeed) leave(ip string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.streams[ip]--; f.streams[ip] <= 0 {
+		delete(f.streams, ip)
+	}
+}
+
+// stations returns a snapshot at most 1.5 s old. The lock is held while
+// loading, so concurrent streams wait for one query instead of each
+// running their own.
+func (f *liveFeed) stations(ctx context.Context, load func(context.Context) ([]stationView, error)) ([]stationView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.data != nil && time.Since(f.at) < 1500*time.Millisecond {
+		return f.data, nil
+	}
+	data, err := load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	f.data, f.at = data, time.Now()
+	return data, nil
+}
+
 // live streams charger status every 2 s as server-sent events.
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
@@ -571,12 +778,18 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", 500)
 		return
 	}
+	ip := ratelimit.ClientIP(r, s.TrustProxy)
+	if !s.feed.join(ip) {
+		ratelimit.TooMany(w, 30*time.Second)
+		return
+	}
+	defer s.feed.leave(ip)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	for {
-		st, err := s.loadStations(r.Context())
+		st, err := s.feed.stations(r.Context(), s.loadStations)
 		if err != nil {
 			return
 		}
@@ -590,6 +803,8 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.stop.ch: // server is shutting down; the browser reconnects elsewhere
 			return
 		case <-t.C:
 		}

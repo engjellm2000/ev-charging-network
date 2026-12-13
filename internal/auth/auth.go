@@ -118,13 +118,21 @@ func (s *Store) Login(ctx context.Context, email, password string) (*User, strin
 	if bcrypt.CompareHashAndPassword([]byte(*hash), []byte(password)) != nil {
 		return nil, "", ErrBadLogin
 	}
-	token := RandomToken(32)
-	u.CSRF = RandomToken(24)
-	if _, err := s.DB.Exec(ctx, `INSERT INTO sessions (token_hash, driver_id, csrf_token, expires_at) VALUES ($1, $2, $3, $4)`,
-		hashToken(token), u.ID, u.CSRF, time.Now().Add(SessionTTL)); err != nil {
+	token, csrf, err := s.CreateSession(ctx, u.ID)
+	if err != nil {
 		return nil, "", err
 	}
+	u.CSRF = csrf
 	return u, token, nil
+}
+
+// CreateSession starts a session for a user who has already proven who
+// they are. It returns the cookie token and the CSRF token.
+func (s *Store) CreateSession(ctx context.Context, userID int) (token, csrf string, err error) {
+	token, csrf = RandomToken(32), RandomToken(24)
+	_, err = s.DB.Exec(ctx, `INSERT INTO sessions (token_hash, driver_id, csrf_token, expires_at) VALUES ($1, $2, $3, $4)`,
+		hashToken(token), userID, csrf, time.Now().Add(SessionTTL))
+	return token, csrf, err
 }
 
 // Lookup returns the user for a session token, or nil if it is unknown or

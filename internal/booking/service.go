@@ -80,9 +80,10 @@ func (s *Service) Create(ctx context.Context, actor string, r Request) (*Booking
 
 // CreateTx books one slot inside the caller's transaction, so a trip can
 // book all of its stops atomically. It:
-//  1. reads the charger with FOR SHARE, which blocks a concurrent
-//     "mark overheated" until we commit, so we never book a charger that
-//     went bad during this transaction;
+//  1. reads and locks the charger (FOR NO KEY UPDATE). This blocks a
+//     concurrent "mark overheated" until we commit, so we never book a
+//     charger that went bad during this transaction, and it makes writers
+//     for one charger take turns (see LockChargers);
 //  2. inserts the booking; the exclusion constraint rejects an overlap;
 //  3. enqueues the payment-expiry job in the same transaction.
 func CreateTx(ctx context.Context, tx pgx.Tx, r Request) (*Booking, error) {
@@ -90,7 +91,7 @@ func CreateTx(ctx context.Context, tx pgx.Tx, r Request) (*Booking, error) {
 		return nil, ErrBadSlot
 	}
 	var status, health string
-	err := tx.QueryRow(ctx, `SELECT status, health FROM chargers WHERE id = $1 FOR SHARE`, r.ChargerID).Scan(&status, &health)
+	err := tx.QueryRow(ctx, `SELECT status, health FROM chargers WHERE id = $1 FOR NO KEY UPDATE`, r.ChargerID).Scan(&status, &health)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("charger %d: %w", r.ChargerID, ErrNotFound)
 	}
@@ -166,10 +167,47 @@ func (s *Service) inTx(ctx context.Context, actor string, fn func(pgx.Tx) error)
 // Pay confirms a booking that is waiting for payment.
 func (s *Service) Pay(ctx context.Context, actor string, id int64) (b *Booking, err error) {
 	err = s.inTx(ctx, actor, func(tx pgx.Tx) error {
+		if err := LockChargersOfBookings(ctx, tx, []int64{id}); err != nil {
+			return err
+		}
 		b, err = transition(ctx, tx, id, []string{"pending_payment"}, "confirmed", nil)
 		return err
 	})
 	return b, err
+}
+
+// Lock ordering for anything that writes live bookings.
+//
+// The exclusion constraint is checked after the new index entry goes in.
+// So when two transactions write overlapping live slots at the same
+// moment, each one finds the other's uncommitted row and waits for it to
+// finish: a deadlock, which Postgres only breaks after deadlock_timeout
+// (1 s). The writes can be two inserts, or an insert and a confirm
+// (pending_payment -> confirmed writes a new row version that the
+// constraint checks again). Under load this showed up as 500s and
+// multi-second tails.
+//
+// So every writer of live bookings first locks the chargers involved with
+// FOR NO KEY UPDATE, in charger id order. Writers for the same charger take
+// turns (each holds the lock for a few milliseconds), writers for
+// different chargers still run in parallel, and the loser of a race gets an
+// ordinary exclusion error and re-plans. Sorting by id keeps two multi-stop
+// trips from locking the same chargers in opposite orders. FOR NO KEY
+// UPDATE rather than FOR UPDATE leaves the foreign-key checks of bookings
+// (FOR KEY SHARE) unblocked.
+
+// LockChargers locks the chargers for writing bookings, in id order.
+func LockChargers(ctx context.Context, tx pgx.Tx, chargerIDs []int) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM chargers WHERE id = ANY ($1) ORDER BY id FOR NO KEY UPDATE`, chargerIDs)
+	return err
+}
+
+// LockChargersOfBookings takes FOR NO KEY UPDATE on the chargers of these
+// bookings, in id order. Used before confirming bookings.
+func LockChargersOfBookings(ctx context.Context, tx pgx.Tx, bookingIDs []int64) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM chargers WHERE id IN (SELECT charger_id FROM bookings WHERE id = ANY ($1))
+		ORDER BY id FOR NO KEY UPDATE`, bookingIDs)
+	return err
 }
 
 // Cancel cancels a live booking.

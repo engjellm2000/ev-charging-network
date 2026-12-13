@@ -48,7 +48,8 @@ func setup(t *testing.T) *env {
 			t.Fatal(err)
 		}
 	}
-	s := &api.Server{App: a, Static: web.FS, Auth: a.Auth, Payments: a.Payments, WebhookSecret: secret}
+	s := &api.Server{App: a, Static: web.FS, Auth: a.Auth, Payments: a.Payments, WebhookSecret: secret,
+		MetricsToken: "metrics-test-token"}
 	srv := httptest.NewServer(s.Routes())
 	t.Cleanup(srv.Close)
 	a.Payments.CheckoutBase = srv.URL + "/mockpay/"
@@ -340,5 +341,57 @@ func TestLatePaymentIsFlaggedForRefund(t *testing.T) {
 	e.pool.QueryRow(ctx, `SELECT status, coalesce(note, '') FROM payments WHERE id = $1`, p.ID).Scan(&status, &note)
 	if status != "refund_due" || !strings.Contains(note, "expired") {
 		t.Fatalf("status %s note %q, want refund_due", status, note)
+	}
+}
+
+func TestDirectBookingLimits(t *testing.T) {
+	e := setup(t)
+	ava := e.login("ava@example.test", "ava-password-1")
+	at := time.Now().Add(time.Hour).Truncate(time.Minute)
+	book := func(charger int, start time.Time, d time.Duration) int {
+		code, _ := ava.do("POST", "/api/bookings", map[string]any{"charger_id": charger, "start": start, "end": start.Add(d)})
+		return code
+	}
+	if code := book(5, at, 3*time.Hour); code != 400 {
+		t.Fatalf("3-hour booking: %d, want 400", code)
+	}
+	if code := book(5, at.Add(72*time.Hour), time.Hour); code != 400 {
+		t.Fatalf("booking 3 days ahead: %d, want 400", code)
+	}
+	if code := book(5, at.Add(-2*time.Hour), time.Hour); code != 400 {
+		t.Fatalf("booking in the past: %d, want 400", code)
+	}
+	if book(5, at, time.Hour) != 201 || book(6, at, time.Hour) != 201 {
+		t.Fatal("two normal bookings should succeed")
+	}
+	if code := book(7, at, time.Hour); code != 400 {
+		t.Fatalf("third unpaid booking: %d, want 400", code)
+	}
+}
+
+// /metrics is only on the public listener with the bearer token, and the
+// profiler never is (it lives on the separate ops listener).
+func TestOpsEndpointsNeedToken(t *testing.T) {
+	e := setup(t)
+	get := func(path, token string) int {
+		req, _ := http.NewRequest("GET", e.srv.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get("/metrics", ""); code != 401 {
+		t.Fatalf("metrics without token: %d, want 401", code)
+	}
+	if code := get("/metrics", "metrics-test-token"); code != 200 {
+		t.Fatalf("metrics with token: %d, want 200", code)
+	}
+	if code := get("/debug/pprof/", "metrics-test-token"); code == 200 {
+		t.Fatal("pprof must not be served on the public listener")
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"evcharge/internal/auth"
 	"evcharge/internal/booking"
 	"evcharge/internal/db"
+	"evcharge/internal/logx"
 	"evcharge/internal/osm"
 	"evcharge/internal/payments"
 	"evcharge/internal/seed"
@@ -36,9 +38,14 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: evcharge migrate | seed [-map luxembourg|grid] | import-osm -in raw.json -out map.json -name N | serve [-addr :8080] [-workers 4] | lab [-n 20] [-charger 1]")
+		fmt.Fprintln(os.Stderr, "usage: evcharge migrate [up|down -steps N|status] | seed [-map luxembourg|grid] | import-osm -in raw.json -out map.json -name N | serve [-addr :8080] [-workers 4] | lab [-n 20] [-charger 1] | healthcheck")
 		os.Exit(2)
 	}
+	// LOG_FORMAT=json for log collectors; LOG_LEVEL=debug|info|warn|error.
+	var level slog.Level
+	_ = level.UnmarshalText([]byte(os.Getenv("LOG_LEVEL")))
+	logx.Setup(os.Stderr, os.Getenv("LOG_FORMAT") == "json", level)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
@@ -50,6 +57,26 @@ func main() {
 func run(ctx context.Context, cmd string, args []string) error {
 	if cmd == "import-osm" { // needs no database
 		return importOSM(args)
+	}
+	if cmd == "healthcheck" { // for Docker HEALTHCHECK: the image has no curl
+		fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+		// Same port serve listens on ($ADDR), so changing it can't break the check.
+		port := "8080"
+		if _, p, err := net.SplitHostPort(os.Getenv("ADDR")); err == nil && p != "" {
+			port = p
+		}
+		url := fs.String("url", "http://127.0.0.1:"+port+"/healthz", "health URL")
+		_ = fs.Parse(args)
+		c := &http.Client{Timeout: 3 * time.Second}
+		resp, err := c.Get(*url)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("%s answered %s", *url, resp.Status)
+		}
+		return nil
 	}
 	pool, err := db.Open(ctx, db.URL())
 	if err != nil {
@@ -91,7 +118,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "seed":
 		fs := flag.NewFlagSet("seed", flag.ExitOnError)
 		mapName := fs.String("map", seed.DefaultMap, "region: an embedded OSM map (luxembourg) or grid")
-		creds := fs.String("credentials", "data/demo-credentials.txt", "file to write the demo logins to")
+		creds := fs.String("credentials", "data/demo-credentials.txt", `file to write the demo logins to ("-" for stdout)`)
 		_ = fs.Parse(args)
 		if err := db.Migrate(ctx, pool); err != nil {
 			return err
@@ -100,12 +127,14 @@ func run(ctx context.Context, cmd string, args []string) error {
 
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
-		addr := fs.String("addr", "127.0.0.1:8080", "listen address")
+		addr := fs.String("addr", envOr("ADDR", "127.0.0.1:8080"), "listen address (or $ADDR)")
+		opsAddr := fs.String("ops-addr", "", "separate listener for /metrics and /debug/pprof, e.g. 127.0.0.1:9090 (keep it private)")
 		workers := fs.Int("workers", 4, "job workers")
 		publicURL := fs.String("public-url", "", "URL the app is reached at (default http://<addr>)")
-		mockPay := fs.Bool("mock-payments", true, "serve the built-in MockPay provider (development only)")
+		mockPay := fs.Bool("mock-payments", false, "serve the built-in MockPay provider: anyone can mark a checkout paid (development only)")
 		secure := fs.Bool("secure-cookies", false, "mark the session cookie Secure (use behind HTTPS)")
 		trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For (only behind your own proxy)")
+		drain := fs.Duration("drain", 0, "on shutdown, fail /readyz for this long before closing (time for a load balancer to notice)")
 		_ = fs.Parse(args)
 		base := strings.TrimRight(*publicURL, "/")
 		if base == "" {
@@ -130,7 +159,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		a.Payments.CheckoutBase = os.Getenv("PAYMENT_CHECKOUT_URL")
 		apiSrv := &api.Server{App: a, Static: web.FS, Auth: a.Auth, Payments: a.Payments,
-			WebhookSecret: secret, SecureCookies: *secure, TrustProxy: *trustProxy}
+			WebhookSecret: secret, SecureCookies: *secure, TrustProxy: *trustProxy,
+			MetricsToken: os.Getenv("METRICS_TOKEN")}
 		if *mockPay {
 			// Checkout and return links are relative: MockPay is served by this
 			// same server, so the browser stays on whatever host it used and
@@ -142,17 +172,44 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 		srv := &http.Server{Addr: *addr, Handler: apiSrv.Routes(),
 			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
-		go func() {
-			<-ctx.Done()
-			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-		}()
-		go a.Run(ctx)
-		slog.Info("listening", "url", "http://"+*addr)
-		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-			return err
+		appDone := make(chan struct{})
+		go func() { a.Run(ctx); close(appDone) }()
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- srv.ListenAndServe() }()
+		var opsSrv *http.Server
+		if *opsAddr != "" {
+			opsSrv = &http.Server{Addr: *opsAddr, Handler: apiSrv.OpsHandler(), ReadHeaderTimeout: 5 * time.Second}
+			go func() { serveErr <- opsSrv.ListenAndServe() }()
+			slog.Info("ops listener (metrics, pprof)", "url", "http://"+*opsAddr)
 		}
+		slog.Info("listening", "url", "http://"+*addr)
+		select {
+		case err := <-serveErr:
+			return err // couldn't listen, e.g. the port is taken
+		case <-ctx.Done():
+		}
+
+		// Shutdown, in order: stop being ready, let in-flight requests finish,
+		// then wait for the workers to finish their current jobs and the
+		// telemetry buffer to flush. ctx is already cancelled, so workers
+		// claim nothing new.
+		slog.Info("shutting down")
+		apiSrv.BeginShutdown()
+		time.Sleep(*drain)
+		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			slog.Warn("http shutdown", "err", err)
+		}
+		if opsSrv != nil {
+			_ = opsSrv.Shutdown(sctx)
+		}
+		select {
+		case <-appDone:
+		case <-time.After(30 * time.Second):
+			slog.Warn("background work didn't stop within 30 s")
+		}
+		slog.Info("stopped")
 		return nil
 
 	case "lab":
@@ -173,6 +230,13 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return tw.Flush()
 	}
 	return fmt.Errorf("unknown command %q", cmd)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
 
 func importOSM(args []string) error {

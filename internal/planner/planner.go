@@ -9,6 +9,8 @@
 // The approach:
 //  1. Hubs are the origin, the destination and every candidate station.
 //     One Dijkstra per hub gives the fastest drive between any two hubs.
+//     Station trees are cached on the graph, so a plan only searches from
+//     its own origin.
 //  2. A second Dijkstra runs over states (hub, SoC rounded down to 1%,
 //     charged-here flag). The cost is elapsed time since departure. A state
 //     can drive to another hub if the energy for that leg leaves at least the
@@ -221,7 +223,12 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 	trees := make([]*roadgraph.Tree, len(hubNode))
 	treeFor := func(h int) *roadgraph.Tree {
 		if trees[h] == nil {
-			trees[h] = g.DijkstraAll(hubNode[h])
+			if h >= 2 {
+				// Stations are the same for every trip: reuse their trees.
+				trees[h] = g.CachedTree(hubNode[h])
+			} else {
+				trees[h] = g.DijkstraAll(hubNode[h])
+			}
 		}
 		return trees[h]
 	}

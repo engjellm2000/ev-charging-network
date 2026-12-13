@@ -35,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"evcharge/internal/auth"
+	"evcharge/internal/booking"
 	"evcharge/internal/db"
 	"evcharge/internal/jobs"
 )
@@ -297,10 +298,21 @@ func (s *Service) ProcessEvent(ctx context.Context, eventID string) error {
 		if err := json.Unmarshal(body, &ev); err != nil {
 			return jobs.Permanent(err)
 		}
-		p, err := scanPayment(tx.QueryRow(ctx, `SELECT `+payCols+` FROM payments WHERE provider_ref = $1 FOR UPDATE`, ev.Data.ProviderRef))
-		if errors.Is(err, ErrNotFound) {
+		// Lock order matches Checkout and Replan: trip, then payment, then
+		// chargers. Locking the trip makes a payment and a re-plan of the same
+		// trip take turns instead of deadlocking over its bookings.
+		var tripID int64
+		err := tx.QueryRow(ctx, `SELECT trip_id FROM payments WHERE provider_ref = $1`, ev.Data.ProviderRef).Scan(&tripID)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return jobs.Permanent(fmt.Errorf("event %s refers to unknown payment %q", eventID, ev.Data.ProviderRef))
 		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM trips WHERE id = $1 FOR UPDATE`, tripID); err != nil {
+			return err
+		}
+		p, err := scanPayment(tx.QueryRow(ctx, `SELECT `+payCols+` FROM payments WHERE provider_ref = $1 FOR UPDATE`, ev.Data.ProviderRef))
 		if err != nil {
 			return err
 		}
@@ -321,6 +333,9 @@ func (s *Service) ProcessEvent(ctx context.Context, eventID string) error {
 		if ev.Data.AmountCents != p.AmountCents || !strings.EqualFold(ev.Data.Currency, p.Currency) {
 			return setStatus("refund_due", fmt.Sprintf("amount mismatch: charged %d %s, expected %d %s",
 				ev.Data.AmountCents, ev.Data.Currency, p.AmountCents, p.Currency))
+		}
+		if err := booking.LockChargersOfBookings(ctx, tx, p.BookingIDs); err != nil {
+			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE bookings SET status = 'confirmed', paid_at = now()
 			WHERE id = ANY ($1) AND status = 'pending_payment'`, p.BookingIDs)

@@ -3,6 +3,7 @@ package roadgraph
 import (
 	"errors"
 	"math"
+	"sync"
 )
 
 // ErrNoPath means the destination can't be reached.
@@ -132,6 +133,30 @@ func zero(int) float64 { return 0 }
 func (g *Graph) DijkstraAll(src int) *Tree {
 	t, _ := g.search(src, -1, zero)
 	return t
+}
+
+// CachedTree is DijkstraAll for sources that recur, such as charging
+// stations: the road network doesn't change while the app runs, so each
+// tree is computed once and shared. Callers must not modify the result.
+// Concurrent first calls for the same source compute it only once.
+func (g *Graph) CachedTree(src int) *Tree {
+	g.cacheMu.Lock()
+	if g.trees == nil {
+		g.trees = map[int]*cachedTree{}
+	}
+	c := g.trees[src]
+	if c == nil {
+		c = &cachedTree{}
+		g.trees[src] = c
+	}
+	g.cacheMu.Unlock()
+	c.once.Do(func() { c.tree = g.DijkstraAll(src) })
+	return c.tree
+}
+
+type cachedTree struct {
+	once sync.Once
+	tree *Tree
 }
 
 // Dijkstra finds the fastest route from src to dst.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"evcharge/internal/booking"
 	"evcharge/internal/db"
 	"evcharge/internal/jobs"
 	"evcharge/internal/planner"
@@ -69,6 +70,24 @@ func (s *Service) Replan(ctx context.Context, tripID int64, reason string) (*Tri
 			} else { // this charger failed under us: leave now with what we have
 				resumeAt = now
 			}
+		}
+
+		// Lock the chargers of the bookings we are about to cancel first
+		// (booking.LockChargers). Cancelling marks those rows as changed by
+		// this transaction; without the lock, another booker could hold one
+		// of these chargers, wait on a cancelled row, while we wait on its
+		// charger in bookStops: a deadlock.
+		var cancelChargers []int
+		rows, err := tx.Query(ctx, `SELECT DISTINCT charger_id FROM bookings WHERE trip_id = $1
+			AND status IN ('pending_payment','confirmed') AND lower(slot) > $2`, tripID, now)
+		if err != nil {
+			return err
+		}
+		if cancelChargers, err = pgx.CollectRows(rows, pgx.RowTo[int]); err != nil {
+			return err
+		}
+		if err := booking.LockChargers(ctx, tx, cancelChargers); err != nil {
+			return err
 		}
 
 		// Free every booking that starts after now; the new plan replaces them.
@@ -208,7 +227,7 @@ func RequestReplan(ctx context.Context, tx jobs.DBTX, tripID int64, reason strin
 // HandleOverheat runs in the charger_overheated job. In one transaction it
 // marks the charger unhealthy, cancels its bookings that haven't ended, and
 // asks for a re-plan of every affected trip. A booking in progress
-// elsewhere can't sneak in: CreateTx holds FOR SHARE on the charger row,
+// elsewhere can't sneak in: CreateTx holds a lock on the charger row,
 // which this UPDATE has to wait for.
 func HandleOverheat(ctx context.Context, tx pgx.Tx, chargerID int, tempC float64, now time.Time) (cancelled int, err error) {
 	if err := db.SetActor(ctx, tx, "job:charger_overheated"); err != nil {

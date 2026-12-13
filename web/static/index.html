@@ -53,6 +53,7 @@
       <button role="tab" data-tab="jobs" data-op hidden>Jobs</button>
       <button role="tab" data-tab="lab" data-op hidden>Booking lab</button>
       <button role="tab" data-tab="audit" data-op hidden>Audit</button>
+      <button role="tab" data-tab="system" data-op hidden>System</button>
     </nav>
 
     <section class="tab" id="tab-trip" hidden>
@@ -116,6 +117,21 @@
         <dt>for_update</dt><dd>Lock the charger row first, so bookers for one charger take turns.</dd>
         <dt>exclusion</dt><dd>A plain insert. The table constraint rejects any overlapping live slot.</dd>
       </dl>
+    </section>
+
+    <section class="tab" id="tab-system" hidden>
+      <p class="note">Live from the server's metrics, updated every 3 seconds. Rates and percentiles cover the time since the previous update.</p>
+      <h2 class="sub">Requests</h2>
+      <div class="counts" id="sys-http"></div>
+      <div id="sys-http-chart"></div>
+      <h2 class="sub">Bookings and payments</h2>
+      <div class="counts" id="sys-book"></div>
+      <h2 class="sub">Job queue</h2>
+      <div class="counts" id="sys-jobs"></div>
+      <h2 class="sub">Database and process</h2>
+      <div class="counts" id="sys-db"></div>
+      <div id="sys-db-chart"></div>
+      <p class="note">Prometheus can scrape the same numbers from <code>/metrics</code>.</p>
     </section>
 
     <section class="tab" id="tab-audit" hidden>

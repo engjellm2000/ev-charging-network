@@ -26,7 +26,7 @@ The four parts depend on each other:
 
 ## Run it
 
-You need Go 1.22 or newer and Docker.
+You need Go 1.27 or newer and Docker.
 
 ```powershell
 docker compose up -d
@@ -41,8 +41,13 @@ go build -o bin/evcharge.exe ./cmd/evcharge
 ```
 
 ```powershell
-./bin/evcharge.exe serve
+./bin/evcharge.exe serve -mock-payments -ops-addr 127.0.0.1:9090
 ```
+
+`-mock-payments` turns on the built-in test payment provider (it's off by
+default, because anyone who can reach it can mark a checkout paid).
+`-ops-addr` serves `/metrics` and Go's profiler on a separate, private
+port.
 
 `seed` gives every demo account a new random password and writes them to
 `data/demo-credentials.txt` (ignored by git). There are three drivers (Ava,
@@ -88,6 +93,22 @@ go test ./...
 ```
 
 The tests use separate databases (`ev_test_<package>`) and never touch your dev data.
+
+### Everything in containers
+
+```powershell
+docker compose --profile app up -d --build
+```
+
+```powershell
+docker compose run --rm app seed -credentials -
+```
+
+The first command builds the image and starts Postgres and the app on
+http://localhost:8080. The second seeds the database and prints the demo
+logins. The plain `docker compose up -d` from above still starts only
+Postgres. If you already run Postgres or the app on ports 5433 or 8080,
+stop those first.
 
 ## 1. Booking (SQL)
 
@@ -304,19 +325,128 @@ buckets live in memory, so each instance counts on its own.
      never kept quietly.
    * The redirect back from checkout is never treated as proof of payment.
 
-`serve` runs **MockPay**, a stand-in provider with a checkout page. It
-signs its webhooks with the shared secret and delivers every event twice
-on purpose. In production, run with `-mock-payments=false` and set
-`PAYMENT_WEBHOOK_SECRET` and `PAYMENT_CHECKOUT_URL` to the real provider's
-values.
+With `-mock-payments`, `serve` runs **MockPay**, a stand-in provider with a
+checkout page. It signs its webhooks with the shared secret and delivers
+every event twice on purpose. It is off by default. For real use, leave it
+off and set `PAYMENT_WEBHOOK_SECRET` and `PAYMENT_CHECKOUT_URL` to the real
+provider's values.
+
+## 7. Under load
+
+`cmd/loadgen` simulates many drivers at once. Each one plans and books a
+trip, then pays most of them through MockPay and waits until the webhook
+has confirmed the bookings, or cancels some. 40% of trips use four shared
+cross-country routes, so drivers compete for the same chargers. Telemetry
+keeps streaming in the server the whole time. The tool measures latency
+per operation on the client side, and reads the server's own counters from
+`/metrics` before and after the run.
+
+```powershell
+./bin/evcharge.exe serve -addr 127.0.0.1:8090 -mock-payments -ops-addr 127.0.0.1:9091
+```
+
+```powershell
+./bin/loadgen.exe -url http://127.0.0.1:8090 -ops http://127.0.0.1:9091 -drivers 200 -duration 60s
+```
+
+Point the server at a scratch database (`DATABASE_URL=.../ev_load`, seeded
+first), since the run creates thousands of trips. The figures below are
+from 200 drivers for 60 s on an 8-core laptop, starting from a fresh seed
+each time.
+
+| | first run | after the fixes |
+|---|---|---|
+| trips booked per second | 25.5 | 68.8 |
+| plan and book, p50 / p95 | 2,201 / 3,947 ms | 76 / 720 ms |
+| list trips, p95 | 2,783 ms | 136 ms |
+| pay → bookings confirmed, p95 | 10.3 s | 1.1 s |
+| job queue lag, p95 | 9.7 s | 0.8 s |
+| time spent waiting for a database connection | 6,752 s | 497 s |
+| server errors | 0 | 0 |
+
+**What was slow.** The pool looked like the problem: 36,000 waits for one
+of its 20 connections. But `pg_stat_activity` showed those connections
+idle on the Postgres side. A CPU profile (`/debug/pprof/profile` on the ops
+port) explained it: the CPU was saturated, and 85% of the time went into
+the planner. Every plan ran a full Dijkstra over all 19,120 road nodes from
+every station it considered, up to 22 of them per request. Goroutines
+holding connections couldn't get CPU time to finish and give them back.
+
+**Fix 1: cache station trees.** The roads don't change while the server
+runs, so the shortest-path tree from each station is computed once and
+shared (`Graph.CachedTree`). A plan now searches only from its own origin.
+CPU use dropped from 7.2 cores to 2.2.
+
+**Fix 2: deadlocks.** With planning fast, many transactions wrote
+overlapping bookings for the same charger at the same moment. The first
+re-run had 104 failed bookings with `deadlock detected`. The exclusion
+constraint is checked after the new index entry goes in, so two writers
+can each find the other's uncommitted row and wait for it. That happens
+with two inserts, or with an insert and a confirm, which writes a new row
+version. Postgres only breaks the tie after its 1 s deadlock timeout. Now
+every writer of live bookings first locks the chargers involved, in id
+order (`booking.LockChargers`). Writers on one charger take turns for a few
+milliseconds, and the loser gets an ordinary conflict and re-plans.
+`TestRacingWritersNeverDeadlock` races 51 writers per round. It fails within
+two rounds with the old locking and passes 25 rounds with the new.
+
+**What's left.** The CPU now goes mostly into the planner's charge-curve
+maths, the one Dijkstra from the origin, and loading the booking schedule.
+The 422 responses in a run are real outcomes, not errors: at 4,000 trips a
+minute the 67 chargers fill up, and some routes have no free slot within
+the 20-minute wait limit.
+
+## 8. Running it in production
+
+* **Metrics:** the server's metrics are in Prometheus format, from a small
+  hand-written registry (`internal/metrics`). They cover:
+  * requests and latency per route;
+  * trip booking attempts by result (booked, conflict, gave up);
+  * job queue lag, run time and results;
+  * payment webhooks by result;
+  * rate-limit refusals;
+  * telemetry rows;
+  * pool connections and waits.
+
+  They're served on the `-ops-addr` listener, along with `/debug/pprof`.
+  `/metrics` is also on the public port if `METRICS_TOKEN` is set, and then
+  needs it as a bearer token. Neither trusts "the request came from
+  localhost", which is what every request looks like behind a reverse
+  proxy on the same machine.
+* **System tab:** operators see the same numbers in the dashboard's System
+  tab, as live rates and percentiles.
+* **Logs:** every request gets an ID. It's returned in `X-Request-ID`,
+  included in its log line, and shown in the body of a 500 response, so a
+  user's error report leads to the log line. Set `LOG_FORMAT=json` for log
+  collectors and `LOG_LEVEL` for verbosity.
+* **Health:**
+  * `/healthz` answers whenever the process is serving. It deliberately
+    doesn't check the database.
+  * `/readyz` checks the database, and fails as soon as shutdown starts.
+* **Shutdown** on SIGTERM happens in order:
+  1. Readiness fails.
+  2. The server waits `-drain` for the load balancer to notice.
+  3. In-flight requests finish, and live streams are closed.
+  4. Workers finish their current job.
+  5. Telemetry flushes its last batch.
+* **Image:** the `Dockerfile` builds a 29 MB distroless image that runs as
+  a non-root user, with a `HEALTHCHECK` (`evcharge healthcheck`, since the
+  image has no curl). MockPay is off in the image.
+* **CI:** `.github/workflows/ci.yml` runs in GitHub Actions against a
+  Postgres service. It checks formatting, runs `go vet` and
+  `go test -race`, checks that the dashboard script parses, and builds the
+  image.
 
 ## Layout
 
 ```
-cmd/evcharge          migrate [up|down|status] | seed | serve | lab | import-osm
+cmd/evcharge          migrate [up|down|status] | seed | serve | lab | import-osm | healthcheck
+cmd/loadgen           load generator: simulated drivers, latency and server metrics
 internal/db           pool, embedded up/down migrations, error codes
 internal/auth         passwords, sessions, CSRF, roles
 internal/ratelimit    token-bucket limiter and middleware
+internal/metrics      Prometheus-format counters, histograms and gauges
+internal/logx         request IDs in log lines
 internal/payments     checkout, webhook signatures, payment events, MockPay
 internal/booking      booking service, isolation lab
 internal/telemetry    ring buffers, simulator, ingest, partitions, rollups
@@ -335,6 +465,10 @@ web/static            dashboard (plain JS + SVG, embedded in the binary)
 
 * The payment provider is simulated (MockPay). Refunds are flagged
   (`refund_due`) but not sent anywhere.
-* Rate limits are per process, not shared between instances.
+* Rate limits and the live-feed snapshot are per process, not shared
+  between instances.
+* A driver's direct bookings (outside a trip) are capped at 2 hours, at
+  most 24 hours ahead, and 2 unpaid at once. The count is checked before
+  inserting, so two simultaneous requests can both get through.
 * There's no sign-up or password reset; accounts come from `seed`.
 * The car's position is estimated from its plan, not from GPS.

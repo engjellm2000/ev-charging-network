@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,7 @@ import (
 	"evcharge/internal/auth"
 	"evcharge/internal/booking"
 	"evcharge/internal/jobs"
+	"evcharge/internal/metrics"
 	"evcharge/internal/payments"
 	"evcharge/internal/roadgraph"
 	"evcharge/internal/telemetry"
@@ -66,6 +68,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, workers int) (*App, error) {
 	a.Simulator = telemetry.NewSimulator(pool, a.Ingestor.In)
 	a.Payments = &payments.Service{DB: pool}
 	a.Auth = &auth.Store{DB: pool}
+	registerGauges(pool)
 	a.Workers = jobs.NewPool(pool, workers)
 	a.registerHandlers()
 	a.Scheduler = &jobs.Scheduler{DB: pool, Specs: a.periodic()}
@@ -269,3 +272,49 @@ func (a *App) periodic() []jobs.Periodic {
 			}},
 	}
 }
+
+// registerGauges exposes values read at scrape time: the connection pool
+// (the first thing to saturate under load) and the job queue.
+func registerGauges(pool *pgxpool.Pool) {
+	gaugesOnce.Do(func() {
+		metrics.NewGaugeVecFunc("evcharge_db_pool_connections", "Postgres pool connections by state.", "state",
+			func() map[string]float64 {
+				st := currentPool.Load().Stat()
+				return map[string]float64{"acquired": float64(st.AcquiredConns()), "idle": float64(st.IdleConns()),
+					"total": float64(st.TotalConns()), "max": float64(st.MaxConns())}
+			})
+		metrics.NewGaugeFunc("evcharge_db_pool_wait_seconds_total",
+			"Total time callers waited for a free pool connection.", func() float64 {
+				return currentPool.Load().Stat().AcquireDuration().Seconds()
+			})
+		metrics.NewGaugeFunc("evcharge_db_pool_empty_acquires_total",
+			"Acquires that had to wait because every connection was busy.", func() float64 {
+				return float64(currentPool.Load().Stat().EmptyAcquireCount())
+			})
+		metrics.NewGaugeVecFunc("evcharge_jobs_queued", "Queued jobs that are ready to run now, by kind.", "kind",
+			func() map[string]float64 {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				rows, err := currentPool.Load().Query(ctx, `SELECT kind, count(*) FROM jobs
+					WHERE status = 'queued' AND run_at <= now() GROUP BY kind`)
+				if err != nil {
+					return nil
+				}
+				out := map[string]float64{}
+				for rows.Next() {
+					var k string
+					var n int64
+					if rows.Scan(&k, &n) == nil {
+						out[k] = float64(n)
+					}
+				}
+				return out
+			})
+	})
+	currentPool.Store(pool)
+}
+
+var (
+	gaugesOnce  sync.Once
+	currentPool atomic.Pointer[pgxpool.Pool]
+)

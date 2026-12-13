@@ -1,3 +1,10 @@
+# Development: `docker compose up -d` starts only Postgres; run the app
+# with `go build` on your machine (see README).
+#
+# Everything in containers: `docker compose --profile app up -d --build`
+# also builds and starts the app on http://localhost:8080. Seed it once with
+# `docker compose run --rm app seed -credentials -`, which prints the demo
+# logins.
 services:
   db:
     image: postgres:17
@@ -9,5 +16,31 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - evdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ev -d ev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    profiles: ["app"]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://ev:ev@db:5432/ev?sslmode=disable
+      LOG_FORMAT: json
+      # Set these for a real payment provider and run with -mock-payments=false:
+      # PAYMENT_WEBHOOK_SECRET: ...
+      # PAYMENT_CHECKOUT_URL: ...
+      # METRICS_TOKEN: ...   (lets Prometheus scrape /metrics from outside)
+    # A local demo, so MockPay is on: anyone who can reach it can "pay".
+    # Drop -mock-payments and set the payment variables above for real use.
+    command: ["serve", "-public-url", "http://localhost:8080", "-drain", "2s", "-mock-payments"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    stop_grace_period: 40s
+
 volumes:
   evdata:

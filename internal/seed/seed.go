@@ -174,7 +174,9 @@ func Seed(ctx context.Context, pool *pgxpool.Pool, mapName, credFile string) err
 				return err
 			}
 		}
-		if credFile != "" {
+		if credFile == "-" {
+			fmt.Print(creds.String())
+		} else if credFile != "" {
 			if err := os.MkdirAll(filepath.Dir(credFile), 0o755); err != nil {
 				return err
 			}

@@ -523,6 +523,96 @@ async function loadAudit() {
   }).join("") || `<li>Nothing recorded yet.</li>`;
 }
 
+// ---------- system health (operators) ----------
+// Metrics arrive as "name{labels}" -> value. Counters only grow, so the
+// page keeps the previous poll and works with differences.
+const lbl = (k, name) => (k.match(new RegExp(`${name}="([^"]*)"`)) || [])[1];
+function msum(m, name, keep = () => true) {
+  let t = 0;
+  for (const [k, v] of Object.entries(m)) if ((k === name || k.startsWith(name + "{")) && keep(k)) t += v;
+  return t;
+}
+// histQuantile works like Prometheus' histogram_quantile on the change in
+// bucket counts between two polls.
+function histQuantile(prev, cur, name, q, keep = () => true) {
+  const byLe = new Map();
+  for (const [k, v] of Object.entries(cur)) {
+    if (!k.startsWith(name + "_bucket{") || !keep(k)) continue;
+    const le = lbl(k, "le") === "+Inf" ? Infinity : +lbl(k, "le");
+    byLe.set(le, (byLe.get(le) || 0) + v - (prev[k] || 0));
+  }
+  const les = [...byLe.keys()].sort((a, b) => a - b);
+  const total = byLe.get(Infinity) || 0;
+  if (!total) return null;
+  let pl = 0, pc = 0;
+  for (const le of les) {
+    const c = byLe.get(le);
+    if (c >= q * total) return le === Infinity ? pl : pl + (le - pl) * (q * total - pc) / Math.max(1e-9, c - pc);
+    pl = le; pc = c;
+  }
+  return pl;
+}
+const stat = (v, label, cls = "") => `<div class="${cls}">${v}<small>${label}</small></div>`;
+const fmtMs = (s) => (s == null ? "–" : s >= 1 ? `${s.toFixed(1)} s` : `${Math.round(s * 1000)} ms`);
+const notLive = (k) => !k.includes('route="GET /api/live"');
+
+async function loadSystem() {
+  const h = await api("/api/ops/health");
+  const cur = h.metrics, now = new Date(h.now).getTime();
+  const sys = (S.sys ||= { prev: null, hist: [] });
+  const prev = sys.prev;
+  sys.prev = { m: cur, t: now };
+  if (!prev) { $("#sys-http").innerHTML = `<p class="note">Collecting a first sample…</p>`; return; }
+  const dt = Math.max(0.5, (now - prev.t) / 1000), p = prev.m;
+  const d = (name, keep) => msum(cur, name, keep) - msum(p, name, keep);
+  const rate = (name, keep) => d(name, keep) / dt;
+
+  const reqs = rate("evcharge_http_requests_total", notLive);
+  const errs = rate("evcharge_http_requests_total", (k) => /code="5/.test(k));
+  const p95 = histQuantile(p, cur, "evcharge_http_request_seconds", 0.95, notLive);
+  const slowest = Object.keys(cur).filter((k) => k.startsWith("evcharge_http_request_seconds_count{") && notLive(k))
+    .map((k) => ({ route: lbl(k, "route"), n: cur[k] - (p[k] || 0) })).filter((x) => x.n > 0)
+    .map((x) => ({ ...x, p95: histQuantile(p, cur, "evcharge_http_request_seconds", 0.95, (k) => lbl(k, "route") === x.route) }))
+    .sort((a, b) => b.p95 - a.p95)[0];
+  $("#sys-http").innerHTML = stat(reqs.toFixed(1), "requests per second")
+    + stat(errs.toFixed(2), "server errors per second", errs > 0 ? "bad" : "")
+    + stat(fmtMs(p95), "95th percentile latency", p95 > 1 ? "bad" : p95 > 0.25 ? "meh" : "")
+    + (slowest ? stat(fmtMs(slowest.p95), `slowest: ${esc(slowest.route)}`, slowest.p95 > 1 ? "bad" : "") : "")
+    + stat(msum(cur, "evcharge_rate_limited_total").toLocaleString(), "refused by rate limits since start");
+
+  const att = (r) => d("evcharge_trip_booking_attempts_total", (k) => lbl(k, "result") === r);
+  const wh = (r) => msum(cur, "evcharge_payment_webhooks_total", (k) => lbl(k, "result") === r);
+  $("#sys-book").innerHTML = stat((att("booked") * 60 / dt).toFixed(0), "trips booked per minute")
+    + stat((att("slot_conflict") * 60 / dt).toFixed(0), "lost races per minute (re-planned)")
+    + stat(msum(cur, "evcharge_trip_booking_attempts_total", (k) => /gave_up|deadlock|error/.test(lbl(k, "result"))).toLocaleString(), "failed bookings since start")
+    + stat(wh("accepted").toLocaleString(), "payment webhooks accepted")
+    + stat(wh("duplicate").toLocaleString(), "duplicate deliveries ignored")
+    + stat((wh("bad_signature") + wh("stale") + wh("malformed")).toLocaleString(), "webhooks rejected", wh("bad_signature") > 0 ? "meh" : "");
+
+  const lag = histQuantile(p, cur, "evcharge_job_queue_lag_seconds", 0.95);
+  $("#sys-jobs").innerHTML = stat(msum(cur, "evcharge_jobs_queued").toLocaleString(), "ready jobs waiting")
+    + stat(fmtMs(lag), "95th percentile wait before a worker starts", lag > 5 ? "bad" : lag > 1 ? "meh" : "")
+    + stat((rate("evcharge_jobs_total") * 60).toFixed(0), "jobs finished per minute")
+    + stat(msum(cur, "evcharge_jobs_total", (k) => lbl(k, "result") === "dead").toLocaleString(), "dead jobs since start");
+
+  const pool = (s) => msum(cur, "evcharge_db_pool_connections", (k) => lbl(k, "state") === s);
+  const waits = rate("evcharge_db_pool_empty_acquires_total");
+  const up = (now - new Date(h.started_at).getTime()) / 1000;
+  $("#sys-db").innerHTML = stat(`${pool("acquired")} of ${pool("max")}`, "database connections in use", pool("acquired") >= pool("max") ? "meh" : "")
+    + stat(waits.toFixed(1), "waits for a free connection per second", waits > 1 ? "meh" : "")
+    + stat(rate("evcharge_telemetry_readings_total").toFixed(0), "charger readings stored per second")
+    + stat(h.goroutines.toLocaleString(), "goroutines")
+    + stat(`${h.heap_mb.toFixed(0)} MB`, "heap")
+    + stat(up > 3600 ? `${(up / 3600).toFixed(1)} h` : `${Math.round(up / 60)} min`, "up for");
+
+  sys.hist.push({ t: now, reqs, p95: (p95 || 0) * 1000, pool: pool("acquired") });
+  if (sys.hist.length > 120) sys.hist.shift();
+  $("#sys-http-chart").innerHTML = `<div class="chart-key"><span class="ck-p"><b>Requests</b> per second</span><span class="ck-t"><b>95th percentile</b> ms</span></div>`
+    + lineChart([{ points: sys.hist.map((x) => [x.t, x.reqs]), cls: "p" }], { label: "requests per second" })
+    + lineChart([{ points: sys.hist.map((x) => [x.t, x.p95]), cls: "tmp" }], { label: "95th percentile latency in ms" });
+  $("#sys-db-chart").innerHTML = lineChart([{ points: sys.hist.map((x) => [x.t, x.pool]), cls: "p" }], { label: "database connections in use", min: pool("max") });
+}
+
 // ---------- tabs ----------
 let tabTimer = null;
 function switchTab(name) {
@@ -532,6 +622,7 @@ function switchTab(name) {
   if (name === "jobs") { loadJobs(); tabTimer = setInterval(loadJobs, 3000); }
   if (name === "audit") { loadAudit(); tabTimer = setInterval(loadAudit, 4000); }
   if (name === "chargers") renderStations();
+  if (name === "system") { loadSystem(); tabTimer = setInterval(loadSystem, 3000); }
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 

@@ -4,7 +4,14 @@
     {
       "name": "evcharge",
       "runtimeExecutable": "bin/evcharge.exe",
-      "runtimeArgs": ["serve", "-addr", "127.0.0.1:8080"],
+      "runtimeArgs": [
+        "serve",
+        "-addr",
+        "127.0.0.1:8080",
+        "-mock-payments",
+        "-ops-addr",
+        "127.0.0.1:9090"
+      ],
       "port": 8080
     }
   ]

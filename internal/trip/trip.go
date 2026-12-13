@@ -17,6 +17,7 @@ import (
 	"evcharge/internal/booking"
 	"evcharge/internal/db"
 	"evcharge/internal/jobs"
+	"evcharge/internal/metrics"
 	"evcharge/internal/planner"
 	"evcharge/internal/roadgraph"
 )
@@ -126,8 +127,12 @@ func (s *Service) vehicle(ctx context.Context, r PlanRequest) (planner.Vehicle, 
 
 // retryable reports whether a booking failure means "plan again": someone
 // took the slot, or the charger went bad, after we took our snapshot.
+// retryable errors mean another transaction got there first: plan again
+// from fresh data. Deadlocks shouldn't happen given the lock ordering, but
+// if one does it is the same kind of lost race.
 func retryable(err error) bool {
-	return errors.Is(err, booking.ErrSlotTaken) || errors.Is(err, booking.ErrChargerUnusable)
+	return errors.Is(err, booking.ErrSlotTaken) || errors.Is(err, booking.ErrChargerUnusable) ||
+		db.SQLState(err) == db.DeadlockDetected
 }
 
 const maxAttempts = 4
@@ -178,23 +183,48 @@ func (s *Service) PlanAndBook(ctx context.Context, actor string, r PlanRequest) 
 			return err
 		})
 		if err == nil {
+			metricBooking.Inc("booked")
 			return t, plan, nil
 		}
 		if !retryable(err) {
+			metricBooking.Inc("error")
 			return nil, nil, err
+		}
+		if errors.Is(err, booking.ErrChargerUnusable) {
+			metricBooking.Inc("charger_unusable")
+		} else if db.SQLState(err) == db.DeadlockDetected {
+			metricBooking.Inc("deadlock")
+		} else {
+			metricBooking.Inc("slot_conflict") // the exclusion constraint said no
 		}
 		lastErr = err
 		if errors.Is(err, booking.ErrChargerUnusable) && failedStop >= 0 {
 			exclude[plan.Stops[failedStop].ChargerID] = true
 		}
-		slog.Info("trip booking lost a race; planning again", "attempt", attempt, "err", err)
+		slog.InfoContext(ctx, "trip booking lost a race; planning again", "attempt", attempt, "err", err)
 	}
+	metricBooking.Inc("gave_up")
 	return nil, nil, fmt.Errorf("could not book a consistent set of stops after %d attempts: %w", maxAttempts, lastErr)
 }
+
+// metricBooking counts each attempt to book a whole trip in one
+// transaction. slot_conflict means the exclusion constraint rejected a
+// slot that looked free in the planner's snapshot; the trip is re-planned.
+var metricBooking = metrics.NewCounter("evcharge_trip_booking_attempts_total",
+	"Attempts to book all stops of a trip, by result.", "result")
 
 // bookStops books each stop in tx. On error it also returns the index of
 // the failing stop; the caller rolls back the transaction.
 func bookStops(ctx context.Context, tx pgx.Tx, tripID int64, driverID int, stops []planner.Stop) ([]booking.Booking, int, error) {
+	// Lock every stop's charger up front, in id order, before inserting
+	// any booking (see booking.LockChargers).
+	ids := make([]int, 0, len(stops))
+	for _, st := range stops {
+		ids = append(ids, st.ChargerID)
+	}
+	if err := booking.LockChargers(ctx, tx, ids); err != nil {
+		return nil, 0, err
+	}
 	var out []booking.Booking
 	for i, st := range stops {
 		b, err := booking.CreateTx(ctx, tx, booking.Request{
@@ -243,15 +273,12 @@ func (s *Service) Get(ctx context.Context, id int64) (*Trip, error) {
 	return t, nil
 }
 
-func getTrip(ctx context.Context, q jobs.DBTX, id int64, lock bool) (*Trip, error) {
-	sql := `SELECT id, driver_id, origin_node, dest_node, start_soc, depart_at, status, revision, note, plan, updated_at
-	        FROM trips WHERE id = $1`
-	if lock {
-		sql += ` FOR UPDATE`
-	}
+const tripCols = `id, driver_id, origin_node, dest_node, start_soc, depart_at, status, revision, note, plan, updated_at`
+
+func scanTrip(row pgx.Row) (*Trip, error) {
 	t := &Trip{}
 	var body []byte
-	err := q.QueryRow(ctx, sql, id).Scan(&t.ID, &t.DriverID, &t.Origin, &t.Dest, &t.StartSoC, &t.DepartAt,
+	err := row.Scan(&t.ID, &t.DriverID, &t.Origin, &t.Dest, &t.StartSoC, &t.DepartAt,
 		&t.Status, &t.Revision, &t.Note, &body, &t.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -266,26 +293,30 @@ func getTrip(ctx context.Context, q jobs.DBTX, id int64, lock bool) (*Trip, erro
 	return t, nil
 }
 
+func getTrip(ctx context.Context, q jobs.DBTX, id int64, lock bool) (*Trip, error) {
+	sql := `SELECT ` + tripCols + ` FROM trips WHERE id = $1`
+	if lock {
+		sql += ` FOR UPDATE`
+	}
+	return scanTrip(q.QueryRow(ctx, sql, id))
+}
+
 // List returns recent trips without bookings: one driver's, or everyone's
-// when driverID is 0.
+// when driverID is 0. limit is clamped to 1..100.
 func (s *Service) List(ctx context.Context, driverID, limit int) ([]Trip, error) {
-	rows, err := s.DB.Query(ctx, `SELECT id FROM trips WHERE ($1 = 0 OR driver_id = $1) ORDER BY id DESC LIMIT $2`, driverID, limit)
+	limit = max(1, min(limit, 100))
+	rows, err := s.DB.Query(ctx, `SELECT `+tripCols+` FROM trips WHERE ($1 = 0 OR driver_id = $1)
+		ORDER BY id DESC LIMIT $2`, driverID, limit)
 	if err != nil {
 		return nil, err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Trip, 0, len(ids))
-	for _, id := range ids {
-		t, err := getTrip(ctx, s.DB, id, false)
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Trip, error) {
+		t, err := scanTrip(r)
 		if err != nil {
-			return nil, err
+			return Trip{}, err
 		}
-		out = append(out, *t)
-	}
-	return out, nil
+		return *t, nil
+	})
 }
 
 // Cancel cancels a trip and frees every live booking it holds.

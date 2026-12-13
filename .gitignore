@@ -2,3 +2,4 @@ bin/
 *.exe
 data/osm-raw/
 data/demo-credentials.txt
+data/loadtest/

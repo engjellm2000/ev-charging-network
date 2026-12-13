@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"evcharge/internal/db"
+	"evcharge/internal/metrics"
 )
 
 // Thresholds on the 30 s moving average of temperature. The gap between
@@ -209,9 +210,12 @@ func (in *Ingestor) write(ctx context.Context, batch []Reading) error {
 		err = copyRows()
 	}
 	if err == nil {
+		metricReadings.Add(float64(len(batch)))
 		in.mu.Lock()
 		in.written += int64(len(batch))
 		in.mu.Unlock()
 	}
 	return err
 }
+
+var metricReadings = metrics.NewCounter("evcharge_telemetry_readings_total", "Charger readings written to Postgres.")

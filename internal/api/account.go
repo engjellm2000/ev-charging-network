@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"evcharge/internal/auth"
+	"evcharge/internal/metrics"
 	"evcharge/internal/payments"
 	"evcharge/internal/ratelimit"
 	"evcharge/internal/trip"
@@ -103,17 +104,31 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := payments.Verify(s.WebhookSecret, r.Header.Get(payments.SignatureHeader), body, time.Now()); err != nil {
+		if errors.Is(err, payments.ErrStale) {
+			metricWebhooks.Inc("stale")
+		} else {
+			metricWebhooks.Inc("bad_signature")
+		}
 		slog.Warn("rejected payment webhook", "err", err, "ip", ratelimit.ClientIP(r, s.TrustProxy))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 	dup, err := s.Payments.ReceiveWebhook(r.Context(), body)
 	if err != nil {
+		metricWebhooks.Inc("malformed")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if dup {
+		metricWebhooks.Inc("duplicate")
+	} else {
+		metricWebhooks.Inc("accepted")
 	}
 	if dup {
 		slog.Info("payment webhook: duplicate delivery ignored")
 	}
 	writeJSON(w, 200, map[string]bool{"received": true, "duplicate": dup})
 }
+
+var metricWebhooks = metrics.NewCounter("evcharge_payment_webhooks_total",
+	"Payment webhook deliveries by result (accepted, duplicate, bad_signature, stale, malformed).", "result")

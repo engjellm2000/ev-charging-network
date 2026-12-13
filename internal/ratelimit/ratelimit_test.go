@@ -49,7 +49,9 @@ func TestClientIPIgnoresForwardedHeaderByDefault(t *testing.T) {
 	if got := ClientIP(r, false); got != "10.0.0.5" {
 		t.Fatalf("untrusted: got %s", got)
 	}
-	if got := ClientIP(r, true); got != "1.2.3.4" {
+	// Behind a trusted proxy, the proxy's own entry (the last one) counts;
+	// "1.2.3.4" was written by the client and could be anything.
+	if got := ClientIP(r, true); got != "10.0.0.1" {
 		t.Fatalf("trusted proxy: got %s", got)
 	}
 }

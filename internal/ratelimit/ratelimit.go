@@ -15,8 +15,11 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"evcharge/internal/metrics"
 )
 
 type bucket struct {
@@ -25,6 +28,7 @@ type bucket struct {
 }
 
 type Limiter struct {
+	Name  string  // label for the rate-limited counter
 	Rate  float64 // tokens per second
 	Burst float64
 
@@ -61,6 +65,11 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 		return true, 0
 	}
 	wait := time.Duration((1 - b.tokens) / l.Rate * float64(time.Second))
+	name := l.Name
+	if name == "" {
+		name = "unnamed"
+	}
+	metricLimited.Inc(name)
 	return false, wait
 }
 
@@ -88,17 +97,19 @@ func (l *Limiter) Size() int {
 
 // ClientIP returns the caller's IP. X-Forwarded-For is only trusted when
 // the app runs behind a proxy you control (trustProxy); otherwise any
-// client could set it and dodge the limit.
+// client could set it and dodge the limit. Even then only the last entry
+// counts: proxies append the address they saw, so everything to its left
+// came from the client and can be made up.
 func ClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			for i := 0; i < len(xff); i++ {
-				if xff[i] == ',' {
-					xff = xff[:i]
-					break
-				}
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			last := xff[len(xff)-1]
+			if i := strings.LastIndexByte(last, ','); i >= 0 {
+				last = last[i+1:]
 			}
-			return xff
+			if ip := strings.TrimSpace(last); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -129,3 +140,8 @@ func TooMany(w http.ResponseWriter, wait time.Duration) {
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = w.Write([]byte(`{"error":"too many requests; try again in a moment"}`))
 }
+
+var metricLimited = metrics.NewCounter("evcharge_rate_limited_total", "Requests refused with 429, by limiter.", "limiter")
+
+// Named sets the limiter's name for metrics and returns it.
+func (l *Limiter) Named(name string) *Limiter { l.Name = name; return l }

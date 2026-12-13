@@ -6,6 +6,7 @@ import (
 	"context"
 	"math"
 	"math/rand"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,6 +32,10 @@ func (e Edge) Minutes() float64 { return e.LengthKm / e.SpeedKmh * 60 }
 // Graph is a directed graph stored as adjacency lists. Nodes are indexed by
 // position, and Node.ID always equals its index.
 type Graph struct {
+	// Shortest-path trees from fixed sources (see CachedTree).
+	cacheMu sync.Mutex
+	trees   map[int]*cachedTree
+
 	Nodes    []Node
 	Adj      [][]Edge
 	MaxSpeed float64 // used by the A* heuristic
@@ -38,6 +43,9 @@ type Graph struct {
 
 // AddEdge adds one directed edge.
 func (g *Graph) AddEdge(e Edge) {
+	g.cacheMu.Lock()
+	g.trees = nil // cached trees are stale once the graph changes
+	g.cacheMu.Unlock()
 	g.Adj[e.From] = append(g.Adj[e.From], e)
 	if e.SpeedKmh > g.MaxSpeed {
 		g.MaxSpeed = e.SpeedKmh

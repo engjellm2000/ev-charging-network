@@ -3,6 +3,7 @@ package booking_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,6 +112,72 @@ func TestLabShowsTheAnomaly(t *testing.T) {
 		if !want[st] && r.DoubleBooked == 0 {
 			// The race isn't guaranteed to show; it usually does with the sleep.
 			t.Logf("%s happened to avoid the race this run: %+v", st, r)
+		}
+	}
+}
+
+// Writers racing on one charger must lose cleanly (ErrSlotTaken), never by
+// deadlock. Each round races 30 inserts for one empty slot, plus 20 inserts
+// against a pending booking that is being confirmed at the same moment.
+// Before the charger lock (see LockChargers), both races produced
+// "deadlock detected" under load.
+func TestRacingWritersNeverDeadlock(t *testing.T) {
+	pool := testdb.Open(t, "booking")
+	ctx := context.Background()
+	s := &booking.Service{DB: pool}
+	pool.Exec(ctx, `DELETE FROM bookings`)
+	base := time.Now().Add(72 * time.Hour).Truncate(time.Hour)
+
+	for round := 0; round < 25; round++ {
+		free := base.Add(time.Duration(round) * 4 * time.Hour)
+		held := free.Add(2 * time.Hour)
+		pending, err := s.Create(ctx, "test", booking.Request{ChargerID: 3, DriverID: 1, Start: held, End: held.Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var wins int
+		var bad []error
+		start := make(chan struct{})
+		try := func(from time.Time) {
+			defer wg.Done()
+			<-start
+			_, err := s.Create(ctx, "test", booking.Request{ChargerID: 3, DriverID: 2, Start: from, End: from.Add(30 * time.Minute)})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				wins++
+			case !errors.Is(err, booking.ErrSlotTaken):
+				bad = append(bad, err)
+			}
+		}
+		for i := 0; i < 30; i++ {
+			wg.Add(1)
+			go try(free.Add(time.Duration(i) * time.Minute)) // all overlap each other
+		}
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go try(held.Add(time.Duration(i) * 3 * time.Minute)) // all overlap the pending booking
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := s.Pay(ctx, "test", pending.ID); err != nil {
+				mu.Lock()
+				bad = append(bad, err)
+				mu.Unlock()
+			}
+		}()
+		close(start)
+		wg.Wait()
+		if len(bad) > 0 {
+			t.Fatalf("round %d: unexpected errors (want only ErrSlotTaken): %v", round, bad)
+		}
+		if wins != 1 {
+			t.Fatalf("round %d: %d inserts won the free slot, want exactly 1", round, wins)
 		}
 	}
 }

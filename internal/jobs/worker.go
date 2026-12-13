@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"evcharge/internal/metrics"
 )
 
 // Handler runs one job. Returning an error schedules a retry; wrap it in
@@ -144,6 +147,13 @@ func (p *Pool) execute(worker string, j *Job) {
 	ctx, cancel := context.WithTimeout(context.Background(), p.JobTimeout)
 	defer cancel()
 	start := time.Now()
+	// Queue lag: how long a ready job waited before a worker picked it up.
+	// Jobs with dependencies only become ready when their parents finish,
+	// which run_at doesn't record, so they would show that wait as lag.
+	if len(j.DependsOn) == 0 {
+		metricLag.Observe(math.Max(0, start.Sub(j.RunAt).Seconds()), j.Kind)
+	}
+	defer func() { metricJobSeconds.Observe(time.Since(start).Seconds(), j.Kind) }()
 	var err error
 	if !ok {
 		err = Permanent(fmt.Errorf("no handler for kind %q", j.Kind))
@@ -155,6 +165,7 @@ func (p *Pool) execute(worker string, j *Job) {
 			slog.Error("complete job", "id", j.ID, "err", cerr)
 		}
 		slog.Debug("job done", "id", j.ID, "kind", j.Kind, "took", time.Since(start))
+		metricJobs.Inc(j.Kind, "succeeded")
 		return
 	}
 	jitter := time.Duration(rand.Int63n(int64(Backoff(j.Attempts)/4) + 1))
@@ -162,6 +173,11 @@ func (p *Pool) execute(worker string, j *Job) {
 		slog.Error("fail job", "id", j.ID, "err", ferr)
 	}
 	var perm permanentError
+	result := "retry"
+	if errors.As(err, &perm) || j.Attempts >= j.MaxAttempts {
+		result = "dead"
+	}
+	metricJobs.Inc(j.Kind, result)
 	slog.Warn("job failed", "id", j.ID, "kind", j.Kind, "attempt", j.Attempts,
 		"max", j.MaxAttempts, "permanent", errors.As(err, &perm), "err", err)
 }
@@ -182,3 +198,13 @@ func sleep(ctx context.Context, d time.Duration) {
 	case <-time.After(d):
 	}
 }
+
+var (
+	metricLag = metrics.NewHistogram("evcharge_job_queue_lag_seconds",
+		"Time from a job becoming ready (run_at) to a worker claiming it; jobs without dependencies only.",
+		[]float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}, "kind")
+	metricJobSeconds = metrics.NewHistogram("evcharge_job_duration_seconds", "Time spent running a job's handler.",
+		metrics.DefBuckets, "kind")
+	metricJobs = metrics.NewCounter("evcharge_jobs_total", "Finished job attempts by result (succeeded, retry, dead).",
+		"kind", "result")
+)
