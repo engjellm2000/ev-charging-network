@@ -144,14 +144,30 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	type edge struct {
 		A, B  int
 		Speed float64
+		Class int
 	}
+	// Send each road once: a two-way road appears as a pair of directed
+	// edges, so skip the second of the pair. One-way roads are always sent.
 	var edges []edge
 	for _, e := range g.Edges() {
-		if e.From < e.To { // two-way roads: send each once
-			edges = append(edges, edge{e.From, e.To, e.SpeedKmh})
+		if e.From > e.To && hasEdge(g, e.To, e.From) {
+			continue
+		}
+		edges = append(edges, edge{e.From, e.To, e.SpeedKmh, e.Class})
+	}
+	var name, source string
+	places := json.RawMessage("[]")
+	_ = s.App.DB.QueryRow(r.Context(), `SELECT name, source, places FROM road_map`).Scan(&name, &source, &places)
+	writeJSON(w, 200, map[string]any{"nodes": g.Nodes, "edges": edges, "name": name, "source": source, "places": places})
+}
+
+func hasEdge(g *roadgraph.Graph, a, b int) bool {
+	for _, e := range g.Adj[a] {
+		if e.To == b {
+			return true
 		}
 	}
-	writeJSON(w, 200, map[string]any{"nodes": g.Nodes, "edges": edges})
+	return false
 }
 
 type chargerView struct {

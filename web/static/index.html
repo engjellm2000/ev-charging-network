@@ -14,14 +14,16 @@
 <div class="app">
   <main class="mapwrap">
     <header class="masthead">
-      <h1>Chargeway</h1>
+      <h1>Chargeway <span id="map-name"></span></h1>
       <p id="live-line">Connecting to the network…</p>
     </header>
     <svg id="map" role="img" aria-label="Road map of the region with charging stations"></svg>
     <div class="hint" id="map-hint">Click the map to set where you start, then click again for where you're going.</div>
+    <div class="attribution" id="attribution"></div>
     <div class="legend" aria-hidden="true">
-      <span><i class="lg-hwy"></i>Highway, 110 km/h</span>
-      <span><i class="lg-road"></i>Local road, 50 km/h</span>
+      <span><i class="lg-hwy"></i>Motorway</span>
+      <span><i class="lg-major"></i>Main road</span>
+      <span><i class="lg-road"></i>Secondary road</span>
       <span><i class="lg-ok"></i>Charger free</span>
       <span><i class="lg-busy"></i>All chargers busy</span>
       <span><i class="lg-hot"></i>Overheated</span>

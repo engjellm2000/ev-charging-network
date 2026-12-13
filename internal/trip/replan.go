@@ -164,7 +164,24 @@ func joinPlans(s *Service, old *planner.Plan, pos Position, keepCurrentStop bool
 			out.Stops = append(out.Stops, old.Stops[pos.StopIndex])
 		}
 	}
-	out.Legs = append(out.Legs, next.Legs...)
+	// A plan must alternate leg, stop, leg (Locate relies on it). If the kept
+	// part ends with a leg (the car was driving, or its charger failed
+	// before it could charge), that leg and the first new leg are one
+	// continuous drive: merge them.
+	newLegs := next.Legs
+	if len(out.Legs) > len(out.Stops) && len(newLegs) > 0 {
+		last := &out.Legs[len(out.Legs)-1]
+		first := newLegs[0]
+		last.Path = append(append([]int(nil), last.Path...), first.Path[1:]...)
+		last.ToNode = first.ToNode
+		last.Arrive = first.Arrive
+		last.Km += first.Km
+		last.Minutes += first.Minutes
+		last.EnergyKWh += first.EnergyKWh
+		last.EndSoC = first.EndSoC
+		newLegs = newLegs[1:]
+	}
+	out.Legs = append(out.Legs, newLegs...)
 	out.Stops = append(out.Stops, next.Stops...)
 	out.Arrive, out.FinalSoC = next.Arrive, next.FinalSoC
 	for _, l := range out.Legs {

@@ -47,7 +47,15 @@ go build -o bin/evcharge.exe ./cmd/evcharge
 Then open http://127.0.0.1:8080. The database URL defaults to
 `postgres://ev:ev@127.0.0.1:5433/ev` and can be overridden with `DATABASE_URL`.
 
-To see the main flow: click two far-apart points on the map, choose Ava (the
+Map data © OpenStreetMap contributors, available under the ODbL.
+
+To refresh the map, download main roads and places for an area from the
+Overpass API into `data/osm-raw/` (ignored by git), then run
+`evcharge import-osm -in roads.json,places.json -out internal/osm/maps/<name>.json -name <Name>`
+and rebuild.
+
+To see the main flow: click two far-apart points on the map (for example
+the far north and the far south), choose Ava (the
 small battery), keep 35% charge, then click **Plan and book stops**. Next click
 **Make next charger overheat**. Within about 40 seconds the charger turns red,
 its booking is cancelled, and the trip moves to revision 2 with a different
@@ -161,10 +169,20 @@ partitions ─▶ minute ─▶ hour ─▶ report
 
 `internal/roadgraph/`, `internal/planner/`
 
-* **Road graph:** a made-up 140 × 92 km region. It's a jittered grid of
-  50 km/h roads with 110 km/h highways every 7th row and column. About 18% of
-  local roads are removed for detours, using union-find so the graph stays
-  connected. It's stored in `road_nodes` / `road_edges`.
+* **Road graph:** Luxembourg's real road network from OpenStreetMap:
+  motorways, trunk, primary and secondary roads plus their slip roads,
+  about 56 × 81 km. `evcharge import-osm` (`internal/osm`) turns an
+  Overpass extract into the map file embedded in the binary
+  (`internal/osm/maps/luxembourg.json`, 19k nodes, 36k directed edges). It:
+  * projects latitude/longitude to kilometres;
+  * reads speeds from `maxspeed`, or uses a default per road type;
+  * follows `oneway` rules (motorways and roundabouts are one-way by default);
+  * cuts each road at junctions, keeping a shape point every 300 m;
+  * keeps only the largest strongly connected component (Kosaraju), so
+    every node can reach every other node.
+
+  Stations sit on major roads and take the name of the nearest town.
+  `evcharge seed -map grid` still builds the old made-up region.
 * **Dijkstra, then A\*:** both use a hand-written binary heap. Edge weight is
   travel time. The A* heuristic is straight-line distance at top speed, which
   never overestimates, so A* returns the same optimum while exploring about
@@ -207,7 +225,9 @@ internal/db           pool, embedded migrations, error codes
 internal/booking      booking service, isolation lab
 internal/telemetry    ring buffers, simulator, ingest, partitions, rollups
 internal/jobs         queue, workers, scheduler, DAG
-internal/roadgraph    grid generator, Dijkstra, A*
+internal/roadgraph    graph, grid generator, Dijkstra, A*
+internal/osm          OpenStreetMap import, embedded Luxembourg map
+internal/seed         demo data: stations, chargers, drivers, background bookings
 internal/planner      battery-aware stop planner, availability schedule
 internal/trip         plan + atomic booking, locate, re-plan, overheat handling
 internal/app          wiring: handlers, schedules, nightly workflow

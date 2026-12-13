@@ -22,6 +22,7 @@ type Edge struct {
 	To       int     `json:"to"`
 	LengthKm float64 `json:"length_km"`
 	SpeedKmh float64 `json:"speed_kmh"`
+	Class    int     `json:"class"` // 0 motorway/trunk, 1 primary, 2 secondary or local
 }
 
 // Minutes is the travel time of the edge in minutes.
@@ -35,7 +36,8 @@ type Graph struct {
 	MaxSpeed float64 // used by the A* heuristic
 }
 
-func (g *Graph) addEdge(e Edge) {
+// AddEdge adds one directed edge.
+func (g *Graph) AddEdge(e Edge) {
 	g.Adj[e.From] = append(g.Adj[e.From], e)
 	if e.SpeedKmh > g.MaxSpeed {
 		g.MaxSpeed = e.SpeedKmh
@@ -152,13 +154,13 @@ func GenerateGrid(c GridConfig) *Graph {
 			continue // safe to drop: still connected through other roads
 		}
 		parent[ra] = rb
-		speed := 50.0
+		speed, class := 50.0, 2
 		if cd.highway {
-			speed = 110
+			speed, class = 110, 0
 		}
 		l := g.Dist(cd.a, cd.b) * 1.05 // roads are never perfectly straight
-		g.addEdge(Edge{From: cd.a, To: cd.b, LengthKm: l, SpeedKmh: speed})
-		g.addEdge(Edge{From: cd.b, To: cd.a, LengthKm: l, SpeedKmh: speed})
+		g.AddEdge(Edge{From: cd.a, To: cd.b, LengthKm: l, SpeedKmh: speed, Class: class})
+		g.AddEdge(Edge{From: cd.b, To: cd.a, LengthKm: l, SpeedKmh: speed, Class: class})
 	}
 	return g
 }
@@ -177,9 +179,9 @@ func (g *Graph) Save(ctx context.Context, tx pgx.Tx) error {
 	}
 	var edgeRows [][]any
 	for _, e := range g.Edges() {
-		edgeRows = append(edgeRows, []any{e.From, e.To, e.LengthKm, e.SpeedKmh})
+		edgeRows = append(edgeRows, []any{e.From, e.To, e.LengthKm, e.SpeedKmh, e.Class})
 	}
-	_, err := tx.CopyFrom(ctx, pgx.Identifier{"road_edges"}, []string{"from_node", "to_node", "length_km", "speed_kmh"}, pgx.CopyFromRows(edgeRows))
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{"road_edges"}, []string{"from_node", "to_node", "length_km", "speed_kmh", "class"}, pgx.CopyFromRows(edgeRows))
 	return err
 }
 
@@ -200,20 +202,20 @@ func Load(ctx context.Context, pool *pgxpool.Pool) (*Graph, error) {
 	}
 	g.Nodes = nodes
 	g.Adj = make([][]Edge, len(nodes))
-	rows, err = pool.Query(ctx, `SELECT from_node, to_node, length_km, speed_kmh FROM road_edges`)
+	rows, err = pool.Query(ctx, `SELECT from_node, to_node, length_km, speed_kmh, class FROM road_edges`)
 	if err != nil {
 		return nil, err
 	}
 	edges, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Edge, error) {
 		var e Edge
-		err := r.Scan(&e.From, &e.To, &e.LengthKm, &e.SpeedKmh)
+		err := r.Scan(&e.From, &e.To, &e.LengthKm, &e.SpeedKmh, &e.Class)
 		return e, err
 	})
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range edges {
-		g.addEdge(e)
+		g.AddEdge(e)
 	}
 	return g, nil
 }

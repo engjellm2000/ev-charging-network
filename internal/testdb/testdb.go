@@ -53,7 +53,7 @@ func Open(t *testing.T, name string) *pgxpool.Pool {
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if err := seed.Seed(ctx, pool); err != nil {
+	if err := seed.Seed(ctx, pool, seed.DefaultMap); err != nil {
 		t.Fatal(err)
 	}
 	return pool

@@ -14,7 +14,8 @@ import (
 	"evcharge/internal/testdb"
 )
 
-// A long trip for Ava (40 kWh) from corner to corner at 35% charge.
+// A long trip for Ava (40 kWh) at 35% charge, from the northernmost to the
+// southernmost node of the seeded map.
 func longTrip(t *testing.T) (*Service, PlanRequest) {
 	pool := testdb.Open(t, "trip")
 	g, err := roadgraph.Load(context.Background(), pool)
@@ -23,7 +24,16 @@ func longTrip(t *testing.T) (*Service, PlanRequest) {
 	}
 	// Remove background bookings so results don't depend on the random seed.
 	pool.Exec(context.Background(), `DELETE FROM bookings`)
-	return &Service{DB: pool, Graph: g}, PlanRequest{DriverID: 1, Origin: 0, Dest: len(g.Nodes) - 1, StartSoC: 0.35}
+	north, south := 0, 0
+	for _, n := range g.Nodes {
+		if n.Y < g.Nodes[north].Y {
+			north = n.ID
+		}
+		if n.Y > g.Nodes[south].Y {
+			south = n.ID
+		}
+	}
+	return &Service{DB: pool, Graph: g}, PlanRequest{DriverID: 1, Origin: north, Dest: south, StartSoC: 0.35}
 }
 
 func TestPlanAndBookBooksEveryStop(t *testing.T) {
@@ -183,10 +193,17 @@ func TestReplanMidTripStartsFromCurrentPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := after.Plan
-	// The first leg ends where the car will be, and the next leg starts there.
-	if p.Legs[0].ToNode != pos.Node || p.Legs[1].FromNode != pos.Node {
-		t.Fatalf("joined plan doesn't pass through position node %d: leg0 to %d, leg1 from %d",
-			pos.Node, p.Legs[0].ToNode, p.Legs[1].FromNode)
+	// Legs and stops must still alternate, with the driven part and the new
+	// part joined into one leg that passes through the car's position.
+	if len(p.Legs) != len(p.Stops)+1 {
+		t.Fatalf("%d legs, %d stops: want legs = stops + 1", len(p.Legs), len(p.Stops))
+	}
+	if p.Legs[0].Path[pos.PathIndex] != pos.Node || p.Legs[0].FromNode != req.Origin {
+		t.Fatalf("first leg doesn't start at origin and pass through position node %d", pos.Node)
+	}
+	// Right after the re-plan the car is still driving, not charging.
+	if now := Locate(s.Graph, &p.Plan, mid.Add(time.Minute)); now.Phase != "driving" {
+		t.Fatalf("after re-plan the car should still be driving, got %s", now.Phase)
 	}
 	if p.Legs[len(p.Legs)-1].ToNode != req.Dest {
 		t.Fatal("plan no longer ends at destination")

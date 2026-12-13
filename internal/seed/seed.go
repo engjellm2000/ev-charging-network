@@ -3,7 +3,9 @@ package seed
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"evcharge/internal/db"
+	"evcharge/internal/osm"
 	"evcharge/internal/roadgraph"
 )
 
@@ -21,11 +24,55 @@ var stationNames = []string{
 	"Thornbury", "Galewood", "Redcliff", "Oakhaven",
 }
 
+// DefaultMap is the region used when none is given.
+const DefaultMap = "luxembourg"
+
+// Region is a road graph plus the hints the seed needs to place stations.
+type Region struct {
+	Name   string
+	Source string
+	Graph  *roadgraph.Graph
+	Places []osm.Place
+	// Major reports whether a node is on a motorway, trunk or primary road.
+	Major func(node int) bool
+}
+
+// LoadRegion returns "grid" (the made-up region) or an embedded OSM map.
+func LoadRegion(name string) (*Region, error) {
+	if name == "" {
+		name = DefaultMap
+	}
+	if name == "grid" {
+		c := roadgraph.DefaultGrid
+		return &Region{Name: "Made-up grid", Source: "generated", Graph: roadgraph.GenerateGrid(c),
+			Major: func(id int) bool { return (id%c.W)%c.HighwayEvery == 0 || (id/c.W)%c.HighwayEvery == 0 }}, nil
+	}
+	m, err := osm.Load(name)
+	if err != nil {
+		return nil, err
+	}
+	g := m.Graph()
+	major := make([]bool, len(g.Nodes))
+	for _, es := range g.Adj {
+		for _, e := range es {
+			if e.Class <= osm.ClassPrimary {
+				major[e.From], major[e.To] = true, true
+			}
+		}
+	}
+	return &Region{Name: m.Name, Source: m.Source, Graph: g, Places: m.Places,
+		Major: func(id int) bool { return major[id] }}, nil
+}
+
 // Seed wipes the app data and builds a fresh region: road graph, stations,
 // chargers, drivers, and background bookings from other drivers, so
 // availability matters when planning.
-func Seed(ctx context.Context, pool *pgxpool.Pool) error {
-	g := roadgraph.GenerateGrid(roadgraph.DefaultGrid)
+func Seed(ctx context.Context, pool *pgxpool.Pool, mapName string) error {
+	reg, err := LoadRegion(mapName)
+	if err != nil {
+		return err
+	}
+	g := reg.Graph
 	r := rand.New(rand.NewSource(7))
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		if err := db.SetActor(ctx, tx, "seed"); err != nil {
@@ -33,7 +80,7 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 		if _, err := tx.Exec(ctx, `TRUNCATE bookings, trips, chargers, stations, drivers, audit_log,
 			jobs, workflow_runs, schedules, booking_lab, readings_minute, readings_hour, daily_report,
-			rollup_watermarks RESTART IDENTITY CASCADE`); err != nil {
+			rollup_watermarks, road_map RESTART IDENTITY CASCADE`); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `TRUNCATE readings`); err != nil {
@@ -42,22 +89,29 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 		if err := g.Save(ctx, tx); err != nil {
 			return err
 		}
-
-		// Spread stations out: pick random nodes at least 16 km apart,
-		// preferring highway intersections (on a highway row or column).
-		var picked []int
-		onHighway := func(id int) bool {
-			c := roadgraph.DefaultGrid
-			return (id%c.W)%c.HighwayEvery == 0 || (id/c.W)%c.HighwayEvery == 0
+		places, _ := json.Marshal(reg.Places)
+		if _, err := tx.Exec(ctx, `INSERT INTO road_map (name, source, places) VALUES ($1, $2, $3)`,
+			reg.Name, reg.Source, places); err != nil {
+			return err
 		}
-		for tries := 0; len(picked) < len(stationNames) && tries < 20000; tries++ {
+
+		// Spread stations out: random nodes on major roads, at least
+		// spacing km apart. Spacing scales with the region, about a
+		// tenth of its diagonal.
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, n := range g.Nodes {
+			minX, minY, maxX, maxY = math.Min(minX, n.X), math.Min(minY, n.Y), math.Max(maxX, n.X), math.Max(maxY, n.Y)
+		}
+		spacing := math.Hypot(maxX-minX, maxY-minY) / 10.5
+		var picked []int
+		for tries := 0; len(picked) < 22 && tries < 50000; tries++ {
 			id := r.Intn(len(g.Nodes))
-			if !onHighway(id) && r.Float64() < 0.6 {
+			if !reg.Major(id) && r.Float64() < 0.8 {
 				continue
 			}
 			ok := true
 			for _, p := range picked {
-				if g.Dist(p, id) < 16 {
+				if g.Dist(p, id) < spacing {
 					ok = false
 					break
 				}
@@ -66,11 +120,12 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 				picked = append(picked, id)
 			}
 		}
+		names := stationNamesFor(g, picked, reg.Places)
 		powers := []float64{50, 150, 150, 350}
 		for i, node := range picked {
 			var sid int
 			if err := tx.QueryRow(ctx, `INSERT INTO stations (name, node_id) VALUES ($1, $2) RETURNING id`,
-				stationNames[i], node).Scan(&sid); err != nil {
+				names[i], node).Scan(&sid); err != nil {
 				return err
 			}
 			n := 2 + r.Intn(3)
@@ -129,4 +184,31 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 			len(g.Nodes), len(picked), len(ids), len(drivers), booked)
 		return nil
 	})
+}
+
+// stationNamesFor names each station after the nearest town or village not
+// already used (within 8 km), and falls back to made-up names.
+func stationNamesFor(g *roadgraph.Graph, nodes []int, places []osm.Place) []string {
+	used := map[string]bool{}
+	out := make([]string, len(nodes))
+	fallback := 0
+	for i, id := range nodes {
+		n := g.Nodes[id]
+		best, bestD := "", 8.0
+		for _, p := range places {
+			if used[p.Name] {
+				continue
+			}
+			if d := math.Hypot(p.X-n.X, p.Y-n.Y); d < bestD {
+				best, bestD = p.Name, d
+			}
+		}
+		if best == "" {
+			best = stationNames[fallback%len(stationNames)]
+			fallback++
+		}
+		used[best] = true
+		out[i] = best
+	}
+	return out
 }

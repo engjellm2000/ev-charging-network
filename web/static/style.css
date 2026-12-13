@@ -30,6 +30,7 @@ button, input, select { font: inherit; color: inherit; }
   font: 700 44px/1 var(--cond); margin: 0; letter-spacing: -.01em;
   color: var(--ink); text-shadow: 0 0 6px var(--paper), 0 0 2px var(--paper);
 }
+#map-name { font-weight: 500; color: var(--ink-2); }
 .masthead p { margin: 4px 0 0; font: 500 15px var(--cond); color: var(--ink-2); text-shadow: 0 0 4px var(--paper); }
 #map { width: 100%; height: 100%; display: block; cursor: crosshair; }
 .road { stroke: #fff; stroke-linecap: round; }
@@ -41,14 +42,16 @@ button, input, select { font: inherit; color: inherit; }
 .route.done { stroke: #8C9BB8; }
 .station { cursor: pointer; }
 .station .plug { stroke: #fff; }
-.station text { font: 600 2.1px var(--cond); fill: var(--ink); paint-order: stroke; stroke: var(--paper); stroke-width: .6px; pointer-events: none; }
+.station text { font: 600 var(--label-size, 2.1px) var(--cond); fill: var(--ink); paint-order: stroke; stroke: var(--paper); pointer-events: none; }
 .station.sel .plug { stroke: var(--ink); }
 .heat { fill: none; }
-@keyframes alarm { 0% { r: 1.6; opacity: .9 } 100% { r: 5; opacity: 0 } }
-.alarm { fill: none; stroke: var(--hot); stroke-width: .5; animation: alarm 1.4s ease-out infinite; }
-.endpin circle { stroke: #fff; stroke-width: .5; }
-.endpin text { font: 700 2.2px var(--cond); fill: #fff; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
-.car { fill: var(--route); stroke: #fff; stroke-width: .6; }
+@keyframes alarm { 0% { transform: scale(1); opacity: .9 } 100% { transform: scale(3); opacity: 0 } }
+.alarm { fill: none; stroke: var(--hot); animation: alarm 1.4s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+.endpin circle { stroke: #fff; }
+.endpin text { font-family: var(--cond); font-weight: 700; fill: #fff; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+.car { fill: var(--route); stroke: #fff; }
+.road.major { stroke: #FFFDF6; }
+.attribution { position: absolute; right: 10px; bottom: 6px; font-size: 12px; color: var(--ink-2); }
 
 .hint {
   position: absolute; left: 22px; bottom: 54px; background: var(--panel); padding: 8px 12px;
@@ -58,6 +61,7 @@ button, input, select { font: inherit; color: inherit; }
 .legend i { display: inline-block; vertical-align: middle; margin-right: 6px; }
 .lg-hwy { width: 22px; height: 5px; background: var(--hwy); outline: 1px solid var(--hwy-case); }
 .lg-road { width: 22px; height: 3px; background: #fff; outline: 1px solid var(--road-case); }
+.lg-major { width: 22px; height: 4px; background: #FFFDF6; outline: 1px solid var(--road-case); }
 .lg-ok, .lg-busy, .lg-hot { width: 11px; height: 11px; border-radius: 50%; }
 .lg-ok { background: var(--ok); } .lg-busy { background: var(--busy); } .lg-hot { background: var(--hot); }
 
@@ -181,5 +185,5 @@ dl.explain dd { margin: 0; color: var(--ink-2); }
   .legend, .hint { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .alarm { animation: none; r: 3; opacity: .6; }
+  .alarm { animation: none; transform: scale(2); opacity: .6; }
 }

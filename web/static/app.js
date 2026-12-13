@@ -42,23 +42,34 @@ const map = $("#map");
 async function drawMap() {
   const g = await api("/api/graph");
   S.nodes = g.nodes;
+  S.places = g.places || [];
   const xs = g.nodes.map((n) => n.x), ys = g.nodes.map((n) => n.y);
-  const minX = Math.min(...xs) - 6, maxX = Math.max(...xs) + 6;
-  const minY = Math.min(...ys) - 16, maxY = Math.max(...ys) + 12; // room for the title and legend
+  const spanX = Math.max(...xs) - Math.min(...xs), spanY = Math.max(...ys) - Math.min(...ys);
+  const pad = Math.max(spanX, spanY) / 150; // scale padding with the region
+  const minX = Math.min(...xs) - 6 * pad, maxX = Math.max(...xs) + 6 * pad;
+  const minY = Math.min(...ys) - 26 * pad, maxY = Math.max(...ys) + 12 * pad; // room for the title and legend
   map.setAttribute("viewBox", `${minX} ${minY} ${maxX - minX} ${maxY - minY}`);
   map.setAttribute("preserveAspectRatio", "xMidYMid meet");
 
-  const roads = svg("g", {}, map);
-  const local = g.edges.filter((e) => e.Speed < 100), hwy = g.edges.filter((e) => e.Speed >= 100);
-  const line = (e, cls, w, parent) => {
+  // Marker and label sizes are in km, so scale them to the region.
+  S.k = pad;
+  document.documentElement.style.setProperty("--label-size", (2.1 * S.k) + "px");
+
+  // One path per road type is far lighter than one <line> per segment.
+  const byClass = [[], [], []];
+  for (const e of g.edges) {
     const a = S.nodes[e.A], b = S.nodes[e.B];
-    svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: cls, "stroke-width": w }, parent);
-  };
+    byClass[Math.min(2, e.Class)].push(`M${a.x} ${a.y}L${b.x} ${b.y}`);
+  }
+  const roads = svg("g", {}, map);
+  const k = S.k;
+  const draw = (cls, cases, w) => svg("path", { d: byClass[cls].join(""), class: cases, "stroke-width": w * k, fill: "none" }, roads);
   // Casing first, fill on top, like a printed atlas.
-  local.forEach((e) => line(e, "road-case", 0.95, roads));
-  local.forEach((e) => line(e, "road", 0.6, roads));
-  hwy.forEach((e) => line(e, "hwy-case", 1.7, roads));
-  hwy.forEach((e) => line(e, "hwy", 1.2, roads));
+  draw(2, "road-case", 0.95); draw(1, "road-case", 1.35);
+  draw(2, "road", 0.6); draw(1, "road major", 0.95);
+  draw(0, "hwy-case", 1.7); draw(0, "hwy", 1.2);
+  if (g.name) $("#map-name").textContent = g.name;
+  if (g.source) $("#attribution").textContent = g.source.split(". Imported")[0];
 
   S.layers.route = svg("g", {}, map);
   S.layers.stations = svg("g", {}, map);
@@ -103,8 +114,8 @@ function drawPins() {
   const pin = (id, label, color) => {
     const n = S.nodes[id];
     const g = svg("g", { class: "endpin" }, L);
-    svg("circle", { cx: n.x, cy: n.y, r: 1.8, fill: color }, g);
-    svg("text", { x: n.x, y: n.y }, g).textContent = label;
+    svg("circle", { cx: n.x, cy: n.y, r: 1.8 * S.k, fill: color, "stroke-width": 0.5 * S.k }, g);
+    svg("text", { x: n.x, y: n.y, "font-size": 2.2 * S.k }, g).textContent = label;
   };
   if (S.origin !== null) pin(S.origin, "A", "#1C2526");
   if (S.dest !== null) pin(S.dest, "B", "#1F3B8C");
@@ -112,8 +123,17 @@ function drawPins() {
 
 function placeLabel(id) {
   const n = S.nodes[id];
-  const near = S.stations.find((s) => Math.hypot(s.x - n.x, s.y - n.y) < 4);
-  return `Junction ${id} (${n.x.toFixed(0)}, ${n.y.toFixed(0)} km)` + (near ? `, near ${near.name}` : "");
+  const near = S.stations.reduce((b, s) => {
+    const d = Math.hypot(s.x - n.x, s.y - n.y);
+    return d < (b?.d ?? 6) ? { s, d } : b;
+  }, null);
+  if (near) return `${near.d < 1 ? "At the" : `${near.d.toFixed(0)} km from the`} ${near.s.name} station`;
+  // Otherwise name the nearest town or village from the map.
+  const town = S.places.reduce((b, p) => {
+    const d = Math.hypot(p.x - n.x, p.y - n.y);
+    return d < (b?.d ?? Infinity) ? { p, d } : b;
+  }, null);
+  return town ? `${town.d < 1.5 ? "In" : "Near"} ${town.p.name}` : `Junction ${id}`;
 }
 
 // Station markers: plug colour from health and bookings, outer ring from temperature.
@@ -143,11 +163,12 @@ function drawStations() {
     const { hot, maxT, allBusy } = stationState(st);
     const g = svg("g", { class: "station" + (S.selStation === st.id ? " sel" : ""), tabindex: 0, role: "button",
       "aria-label": `${st.name}, ${st.chargers.length} chargers${hot ? ", overheated" : ""}` }, L);
-    if (hot) svg("circle", { class: "alarm", cx: st.x, cy: st.y, r: 1.6 }, g);
-    svg("circle", { class: "heat", cx: st.x, cy: st.y, r: 2.2, stroke: tempColor(maxT), "stroke-width": 0.55 }, g);
-    svg("circle", { class: "plug", cx: st.x, cy: st.y, r: 1.45, "stroke-width": 0.4,
+    const k = S.k;
+    if (hot) svg("circle", { class: "alarm", cx: st.x, cy: st.y, r: 1.6 * k, "stroke-width": 0.5 * k }, g);
+    svg("circle", { class: "heat", cx: st.x, cy: st.y, r: 2.2 * k, stroke: tempColor(maxT), "stroke-width": 0.55 * k }, g);
+    svg("circle", { class: "plug", cx: st.x, cy: st.y, r: 1.45 * k, "stroke-width": 0.4 * k,
       fill: hot ? "#C8243B" : allBusy ? "#6B5CA5" : "#0F7A6C" }, g);
-    svg("text", { x: st.x + 2.8, y: st.y + 0.7 }, g).textContent = st.name;
+    svg("text", { x: st.x + 2.8 * k, y: st.y + 0.7 * k, "stroke-width": 0.6 * k }, g).textContent = st.name;
     const open = () => { S.selStation = st.id; switchTab("chargers"); renderStations(); drawStations();
       document.getElementById("st-" + st.id)?.scrollIntoView({ block: "nearest" }); };
     g.addEventListener("click", open);
@@ -236,14 +257,14 @@ function drawRoute(legs, position) {
   const now = Date.now();
   for (const leg of legs) {
     const pts = leg.path.map((id) => `${S.nodes[id].x},${S.nodes[id].y}`).join(" ");
-    svg("polyline", { points: pts, class: "route-case", "stroke-width": 2.1 }, L);
+    svg("polyline", { points: pts, class: "route-case", "stroke-width": 2.1 * S.k }, L);
     const done = leg.arrive && new Date(leg.arrive).getTime() < now;
-    svg("polyline", { points: pts, class: "route" + (done ? " done" : ""), "stroke-width": 1.2 }, L);
+    svg("polyline", { points: pts, class: "route" + (done ? " done" : ""), "stroke-width": 1.2 * S.k }, L);
   }
   const C = S.layers.car;
   C.replaceChildren();
   if (position && position.phase !== "not_started") {
-    svg("circle", { class: "car", cx: position.x, cy: position.y, r: 1.3 }, C);
+    svg("circle", { class: "car", cx: position.x, cy: position.y, r: 1.3 * S.k, "stroke-width": 0.6 * S.k }, C);
   }
 }
 
