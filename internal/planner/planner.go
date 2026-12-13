@@ -8,9 +8,10 @@
 //
 // The approach:
 //  1. Hubs are the origin, the destination and every candidate station.
-//     One Dijkstra per hub gives the fastest drive between any two hubs.
-//     Station trees are cached on the graph, so a plan only searches from
-//     its own origin.
+//     Drive times between hubs come from shortest-path trees cached per
+//     station: one forward (station to everywhere) and one reverse
+//     (everywhere to the station). So a plan does a single A* search of
+//     its own, origin to destination, for the drive without stops.
 //  2. A second Dijkstra runs over states (hub, SoC rounded down to 1%,
 //     charged-here flag). The cost is elapsed time since departure. A state
 //     can drive to another hub if the energy for that leg leaves at least the
@@ -25,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -122,22 +124,29 @@ const (
 // ChargeMinutes is how long it takes to charge from soc a to b (0..1) on a
 // charger of the given power. Full power up to 80%, then the power tapers
 // linearly to 25% of that at 100%, as real batteries do.
+//
+// Time is energy over power, integrated over the SoC range. Below the taper
+// the power is constant, so that part is a division. In the taper the
+// power is p·(1 − k(s − 0.8)) with k = 3.75, and the integral of
+// 1/(1 − k(s − 0.8)) is −ln(1 − k(s − 0.8))/k. So the whole curve has a
+// closed form: a couple of logarithms instead of a loop. The planner asks
+// this for every charge target at every charger it considers, which made
+// the loop the planner's single biggest cost.
 func ChargeMinutes(v Vehicle, chargerKW, a, b float64) float64 {
 	p := math.Min(chargerKW, v.MaxChargeKW)
 	if p <= 0 || b <= a {
 		return 0
 	}
-	const step = 0.005
-	mins := 0.0
-	for s := a; s < b-1e-9; s += step {
-		ds := math.Min(step, b-s)
-		pw := p
-		if s >= taperFrom {
-			pw = p * (1 - 0.75*(s-taperFrom)/(1-taperFrom))
-		}
-		mins += v.BatteryKWh * ds / pw * 60
+	const k = 0.75 / (1 - taperFrom)
+	units := 0.0 // ∫ ds / (power as a share of p)
+	if a < taperFrom {
+		units += math.Min(b, taperFrom) - a
 	}
-	return mins
+	if b > taperFrom {
+		lo := math.Max(a, taperFrom)
+		units += (math.Log(1-k*(lo-taperFrom)) - math.Log(1-k*(b-taperFrom))) / k
+	}
+	return v.BatteryKWh * units / p * 60
 }
 
 type stateKey struct {
@@ -220,17 +229,51 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 	for _, s := range req.Stations {
 		hubNode = append(hubNode, s.Node)
 	}
-	trees := make([]*roadgraph.Tree, len(hubNode))
-	treeFor := func(h int) *roadgraph.Tree {
-		if trees[h] == nil {
-			if h >= 2 {
-				// Stations are the same for every trip: reuse their trees.
-				trees[h] = g.CachedTree(hubNode[h])
-			} else {
-				trees[h] = g.DijkstraAll(hubNode[h])
+	// drive returns the fastest drive between two hubs. From a station the
+	// station's cached tree answers; from the origin to a station, the
+	// station's cached reverse tree. Only origin to destination needs a
+	// search of its own, done once with A*.
+	var direct *roadgraph.Path
+	drive := func(from, to int) (mins, km float64) {
+		switch {
+		case from >= 2:
+			t := g.CachedTree(hubNode[from])
+			return t.Minutes[hubNode[to]], t.Km[hubNode[to]]
+		case to >= 2:
+			t := g.CachedTreeTo(hubNode[to])
+			return t.Minutes[req.Origin], t.Km[req.Origin]
+		default: // origin to destination
+			if direct == nil {
+				// No road is shorter than the straight line (less 5% for map
+				// projection error). If the battery can't cover even that, the
+				// direct drive is impossible and the search can be skipped.
+				minKm := 0.95 * g.Dist(req.Origin, req.Dest)
+				if minKm*v.KWhPerKm/v.BatteryKWh > v.StartSoC-v.ReserveSoC {
+					direct = &roadgraph.Path{Minutes: math.Inf(1)}
+					return direct.Minutes, 0
+				}
+				p, err := g.AStar(req.Origin, req.Dest)
+				if err != nil {
+					p = roadgraph.Path{Minutes: math.Inf(1)}
+				}
+				direct = &p
 			}
+			return direct.Minutes, direct.Km
 		}
-		return trees[h]
+	}
+	path := func(from, to int) (roadgraph.Path, error) {
+		switch {
+		case from >= 2:
+			return g.CachedTree(hubNode[from]).PathTo(hubNode[to])
+		case to >= 2:
+			return g.CachedTreeTo(hubNode[to]).PathFrom(req.Origin)
+		default:
+			drive(0, 1)
+			if math.IsInf(direct.Minutes, 1) {
+				return roadgraph.Path{}, roadgraph.ErrNoPath
+			}
+			return *direct, nil
+		}
 	}
 
 	var labels []label
@@ -260,7 +303,6 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 			goal = it.idx
 			break
 		}
-		tree := treeFor(h)
 		usable := cur.soc - v.ReserveSoC
 
 		// Drive to the destination or to another station.
@@ -268,11 +310,11 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 			if to == h {
 				continue
 			}
-			mins := tree.Minutes[hubNode[to]]
+			mins, km := drive(h, to)
 			if math.IsInf(mins, 1) {
 				continue
 			}
-			need := tree.Km[hubNode[to]] * v.KWhPerKm / v.BatteryKWh
+			need := km * v.KWhPerKm / v.BatteryKWh
 			if need > usable+1e-9 {
 				continue
 			}
@@ -284,14 +326,21 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 		if h >= 2 && !cur.key.charged {
 			st := req.Stations[h-2]
 			arrive := req.Depart.Add(minutes(cur.t))
+			// A longer charge can only start at the same time or later, so a
+			// charger with no slot for one target has none for higher ones.
+			full := make([]bool, len(st.Chargers))
 			for target := (pct(cur.soc)/chargeStep + 1) * chargeStep; target <= socLevels; target += chargeStep {
 				goalSoC := float64(target) / 100
 				var bestStop *Stop
-				for _, c := range st.Chargers {
+				for ci, c := range st.Chargers {
+					if full[ci] {
+						continue
+					}
 					cm := ChargeMinutes(v, c.MaxKW, cur.soc, goalSoC) + stopOverhead
 					dur := roundUp(minutes(cm), slotGranuleMin*time.Minute)
 					start, ok := req.Avail.EarliestFree(c.ID, arrive, dur, req.MaxWait)
 					if !ok {
+						full[ci] = true
 						continue
 					}
 					end := start.Add(dur)
@@ -336,13 +385,13 @@ func PlanTrip(g *roadgraph.Graph, req Request) (*Plan, error) {
 			continue
 		}
 		from, to := hubNode[prev.key.hub], hubNode[cur.key.hub]
-		path, err := treeFor(prev.key.hub).PathTo(to)
+		route, err := path(prev.key.hub, cur.key.hub)
 		if err != nil {
 			return nil, err
 		}
 		leg := Leg{
-			FromNode: from, ToNode: to, Path: path.Nodes, Km: path.Km, Minutes: path.Minutes,
-			EnergyKWh: path.Km * v.KWhPerKm,
+			FromNode: from, ToNode: to, Path: route.Nodes, Km: route.Km, Minutes: route.Minutes,
+			EnergyKWh: route.Km * v.KWhPerKm,
 			Depart:    req.Depart.Add(minutes(prev.t)), Arrive: req.Depart.Add(minutes(cur.t)),
 			StartSoC: prev.soc, EndSoC: cur.soc,
 		}
@@ -368,15 +417,32 @@ func roundUp(d, unit time.Duration) time.Duration {
 }
 
 // Interval is a busy period on one charger.
-type Interval struct{ Start, End time.Time }
+type Interval struct {
+	Start, End time.Time
+	reach      time.Time // the latest End of this and every earlier interval
+}
 
 // Schedule is an in-memory Availability built from a snapshot of bookings.
+// Each charger's intervals are kept sorted by start. Because a long early
+// booking can outlast later ones, each interval also records the latest end
+// so far (reach); reach only grows along the list, so EarliestFree can
+// binary-search past everything that ends before the car arrives.
 type Schedule map[int][]Interval
 
-// Add marks [s, e) as busy on charger c.
+// Add marks [s, e) as busy on charger c. Adding in start order (as
+// LoadSchedule does) appends; out of order it inserts in place.
 func (sc Schedule) Add(c int, s, e time.Time) {
-	sc[c] = append(sc[c], Interval{s, e})
-	sort.Slice(sc[c], func(i, j int) bool { return sc[c][i].Start.Before(sc[c][j].Start) })
+	ivs := sc[c]
+	i := sort.Search(len(ivs), func(k int) bool { return ivs[k].Start.After(s) })
+	ivs = slices.Insert(ivs, i, Interval{Start: s, End: e})
+	for k := i; k < len(ivs); k++ {
+		r := ivs[k].End
+		if k > 0 && ivs[k-1].reach.After(r) {
+			r = ivs[k-1].reach
+		}
+		ivs[k].reach = r
+	}
+	sc[c] = ivs
 }
 
 func (sc Schedule) EarliestFree(c int, t time.Time, dur, maxWait time.Duration) (time.Time, bool) {
@@ -384,7 +450,10 @@ func (sc Schedule) EarliestFree(c int, t time.Time, dur, maxWait time.Duration) 
 	if cand.Before(t) {
 		cand = cand.Add(time.Minute) // never start before the car arrives
 	}
-	for _, iv := range sc[c] { // sorted by start
+	ivs := sc[c]
+	// Every interval before i ends by cand, so none of them can overlap.
+	i := sort.Search(len(ivs), func(k int) bool { return ivs[k].reach.After(cand) })
+	for _, iv := range ivs[i:] { // sorted by start
 		if !iv.End.After(cand) {
 			continue
 		}

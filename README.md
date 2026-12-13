@@ -300,7 +300,12 @@ and refills at a steady rate.
 
 Over the limit the answer is `429` with `Retry-After`. `X-Forwarded-For` is
 ignored unless you pass `-trust-proxy`, since any client could set it. The
-buckets live in memory, so each instance counts on its own.
+buckets live in Postgres (`ratelimit.PGStore`, an unlogged table) so that
+every instance counts against the same limit; see section 9. One upsert
+statement refills and takes a token. If the database can't answer, the
+limiter lets the request through and counts
+`evcharge_rate_limit_store_errors_total`; a limiter shouldn't turn a
+database hiccup into an outage.
 
 ### Payments and webhooks
 
@@ -339,14 +344,16 @@ has confirmed the bookings, or cancels some. 40% of trips use four shared
 cross-country routes, so drivers compete for the same chargers. Telemetry
 keeps streaming in the server the whole time. The tool measures latency
 per operation on the client side, and reads the server's own counters from
-`/metrics` before and after the run.
+`/api/ops/health` before and after the run, summed over every instance. It
+signs in as an operator by creating a session for the seeded operator
+straight in the database.
 
 ```powershell
 ./bin/evcharge.exe serve -addr 127.0.0.1:8090 -mock-payments -ops-addr 127.0.0.1:9091
 ```
 
 ```powershell
-./bin/loadgen.exe -url http://127.0.0.1:8090 -ops http://127.0.0.1:9091 -drivers 200 -duration 60s
+./bin/loadgen.exe -url http://127.0.0.1:8090 -drivers 200 -duration 60s
 ```
 
 Point the server at a scratch database (`DATABASE_URL=.../ev_load`, seeded
@@ -390,11 +397,50 @@ milliseconds, and the loser gets an ordinary conflict and re-plans.
 `TestRacingWritersNeverDeadlock` races 51 writers per round. It fails within
 two rounds with the old locking and passes 25 rounds with the new.
 
-**What's left.** The CPU now goes mostly into the planner's charge-curve
-maths, the one Dijkstra from the origin, and loading the booking schedule.
-The 422 responses in a run are real outcomes, not errors: at 4,000 trips a
-minute the 67 chargers fill up, and some routes have no free slot within
-the 20-minute wait limit.
+**Fix 3: a faster planner.** After fix 1 a profile at 4.4 cores showed the
+planner at 65% of CPU: charge-curve maths 30%, graph search 18%, finding
+free slots 12%.
+
+* *Charge curve in closed form.* `ChargeMinutes` integrated the taper above
+  80% in small steps. Power falls linearly there, so the time is a
+  logarithm and can be written down (`TestChargeMinutesMatchesIntegral`
+  checks it against the old integral).
+* *Reverse trees.* The drive from each station to the destination used a
+  forward search per station. One search backwards from the destination,
+  over reversed edges, gives all of them; it is cached per destination
+  (`Graph.CachedTreeTo`, `Tree.PathFrom`; `TestReverseTreeMatchesForward`
+  checks it on a map with one-way streets).
+* *A\* only when it can pay off.* The direct origin→destination drive uses
+  A\*, and is skipped outright when the battery can't cover 95% of the
+  straight-line distance.
+* *Stop trying a failed charger.* If a charger had no free slot for some
+  target charge level, it won't have one for a higher level either, so the
+  search stops trying it.
+* *Free slots by binary search.* Each charger's bookings are kept sorted,
+  each with the latest end time so far, so the first booking that could
+  overlap is found by binary search instead of a scan
+  (`TestEarliestFreeMatchesScan` compares the two on random schedules).
+
+| `go test -bench . ./internal/planner` | before | after |
+|---|---|---|
+| plan one Luxembourg trip | 28.7 ms | 8.7 ms |
+| build the booking schedule | 5.9 ms | 0.9 ms |
+
+Under the same load (200 drivers), plan and book went from 118 / 1,463 ms
+to 38 / 562 ms (p50 / p95) and CPU from 4.4 cores to 1.1. Trips per second
+stayed at 68.8, because that is how fast 200 drivers with think time ask.
+With 400 drivers one instance booked 119 trips a second, and the database
+connection pool became the limit (84,000 waits).
+
+**Not cached: the booking schedule.** Each plan loads the bookings near the
+route fresh. A schedule cached for a minute would save about a millisecond
+of database time per plan, but every plan made from a stale copy offers
+slots that are already gone, and each of those comes back as a conflict and
+a re-plan. With the CPU no longer short, that trade isn't worth it.
+
+The 422 responses in a run are real outcomes, not errors: at several
+thousand trips a minute the 67 chargers fill up, and some routes have no
+free slot within the 20-minute wait limit.
 
 ## 8. Running it in production
 
@@ -414,7 +460,8 @@ the 20-minute wait limit.
   localhost", which is what every request looks like behind a reverse
   proxy on the same machine.
 * **System tab:** operators see the same numbers in the dashboard's System
-  tab, as live rates and percentiles.
+  tab, as live rates and percentiles, summed over every instance, with a
+  table of instances and which one is the leader.
 * **Logs:** every request gets an ID. It's returned in `X-Request-ID`,
   included in its log line, and shown in the body of a 500 response, so a
   user's error report leads to the log line. Set `LOG_FORMAT=json` for log
@@ -434,8 +481,92 @@ the 20-minute wait limit.
   image has no curl). MockPay is off in the image.
 * **CI:** `.github/workflows/ci.yml` runs in GitHub Actions against a
   Postgres service. It checks formatting, runs `go vet` and
-  `go test -race`, checks that the dashboard script parses, and builds the
+  `go test -race`, checks that the browser scripts parse, and builds the
   image.
+
+## 9. Several instances
+
+`internal/cluster`, `deploy/nginx.conf`, migration `0007_cluster`
+
+```powershell
+docker compose --profile cluster up -d --scale node=3
+```
+
+This starts three app containers behind nginx on http://127.0.0.1:8088.
+Set `CLUSTER_DATABASE_URL` to point them at a database other than the
+compose one. Anything that lived in one process had to move:
+
+| State | One process | Several instances |
+|---|---|---|
+| Rate-limit buckets | a map in memory | unlogged table `rate_buckets`, one upsert per request |
+| Charger simulator | runs in the process | runs only on the leader |
+| Live readings | in-memory ring buffers, fed by the ingestor | every node publishes the readings it wrote on `NOTIFY evcharge_readings`; the others apply them |
+| Overheat / cool commands | change the simulator | `NOTIFY evcharge_faults`, acted on by the leader |
+| Charger status changes | refreshed the live-feed snapshot | a trigger on `chargers` sends `NOTIFY evcharge_chargers`; every node drops its snapshot |
+| Process metrics | `/metrics` | each node writes its own into `instances` every 3 s; the System tab sums them |
+
+* **Leader election** is a session advisory lock held on a dedicated
+  connection (`pg_try_advisory_lock`). Whoever holds it runs the simulator.
+  If that node dies, Postgres releases the lock when the connection drops,
+  and the next node to try (every 2 s) takes over.
+  `TestLeaderFailoverAndNotify` kills the leader and waits for the other
+  node to take over.
+* **Why bookings aren't notified.** Every transaction that runs `NOTIFY`
+  takes one database-wide lock while it commits, so notified commits happen
+  one at a time. Charger status changes are rare, so they are notified;
+  bookings, at a hundred a second, would queue behind that lock. The live
+  feed already reloads bookings every few seconds, which is soon enough.
+* **Payloads** must stay under 8,000 bytes, so readings are packed as
+  arrays (`[charger, unix ms, kW, °C, status]`) and split into chunks.
+* **Jobs** needed no change: `SKIP LOCKED` already lets every node's
+  workers share one queue.
+* **Draining a node.** The first failover test had requests hanging for
+  30 s. nginx kept reusing idle keep-alive connections to the node that was
+  shutting down. Now a node turns off keep-alive as soon as it starts
+  draining, so each response tells nginx to close the connection, and
+  nginx retries a refused connection on another node.
+
+Results, 400 drivers for 60 s, with the nodes and Postgres on one laptop:
+
+| | 1 node | 3 nodes |
+|---|---|---|
+| trips booked per second | 91.0 | 132.6 |
+| plan and book, p50 / p95 | 255 / 2,509 ms | 33 / 425 ms |
+| plans that gave up after conflicts | 464 | 34 |
+| time spent waiting for a database connection | 790 s | 275 s |
+| server errors | 0 | 0 |
+
+Three nodes have three connection pools, which is most of the gain; they
+share the laptop's CPU with Postgres, so this is not three times the
+throughput. With the leader stopped by `docker stop` in the middle of a
+120-driver run, no request failed, the slowest took 2.8 s, and a new
+leader was running the simulator within about 4 s.
+
+## 10. Phone view
+
+`web/static/drive/` at http://localhost:8080/drive/
+
+A page for the driver, sized for a phone and installable as an app (it has
+a web manifest and a service worker). It shows one thing large: the next
+charging stop, as a blue road sign, with the charger's live state along
+the bottom (free, in use, overheated or out of service) from the same
+`/api/live` stream as the dashboard. Below it are the payment button and
+the rest of the route.
+
+* **Planning** uses place names instead of map clicks. `GET /api/places`
+  lists Luxembourg's towns and villages with the road node nearest each.
+* **Re-plans.** When a charger fails, the server re-plans the trip and
+  raises its revision. The phone keeps the last revision the driver has
+  seen. A newer one brings up a yellow detour sign naming the old and new
+  stop, plus a notification if the page is in the background and the
+  driver allowed them.
+* **Payment** goes through MockPay and comes back to `/drive/`. Checkout
+  accepts a `return` path only if it is a path on this site
+  (`SafeReturnPath`), so the link can't be used to send someone elsewhere.
+* **Offline.** The service worker answers from its cache when the network
+  is down: the page itself, and the driver's own trips. The page says how
+  old the copy is. The live stream is never cached. Signing out deletes the
+  cached trips.
 
 ## Layout
 
@@ -456,17 +587,21 @@ internal/osm          OpenStreetMap import, embedded Luxembourg map
 internal/seed         demo data: stations, chargers, drivers, background bookings
 internal/planner      battery-aware stop planner, availability schedule
 internal/trip         plan + atomic booking, locate, re-plan, overheat handling
+internal/cluster      leader election, NOTIFY fan-out, instance heartbeats
 internal/app          wiring: handlers, schedules, nightly workflow
 internal/api          JSON API + SSE live feed
 web/static            dashboard (plain JS + SVG, embedded in the binary)
+web/static/drive      phone view for drivers (PWA)
+deploy                nginx config for the cluster profile
 ```
 
 ## Shortcuts taken on purpose
 
 * The payment provider is simulated (MockPay). Refunds are flagged
   (`refund_due`) but not sent anywhere.
-* Rate limits and the live-feed snapshot are per process, not shared
-  between instances.
+* Each node keeps its own live-feed snapshot and drops it when told a
+  charger changed; bookings show up there within a few seconds, not
+  instantly.
 * A driver's direct bookings (outside a trip) are capped at 2 hours, at
   most 24 hours ahead, and 2 unpaid at once. The count is checked before
   inserting, so two simultaneous requests can both get through.

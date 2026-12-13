@@ -5,8 +5,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,9 +19,11 @@ import (
 
 	"evcharge/internal/auth"
 	"evcharge/internal/booking"
+	"evcharge/internal/cluster"
 	"evcharge/internal/jobs"
 	"evcharge/internal/metrics"
 	"evcharge/internal/payments"
+	"evcharge/internal/ratelimit"
 	"evcharge/internal/roadgraph"
 	"evcharge/internal/telemetry"
 	"evcharge/internal/trip"
@@ -34,6 +39,14 @@ const (
 	JobEnsurePart     = "ensure_partitions"
 	JobDropPartitions = "drop_old_partitions"
 	JobPruneJobs      = "prune_jobs"
+	JobPruneLimits    = "prune_rate_buckets"
+)
+
+// Notification channels between instances.
+const (
+	ChanReadings = "evcharge_readings" // telemetry batches from the leader
+	ChanFaults   = "evcharge_faults"   // operator fault injection, for the leader's simulator
+	ChanChargers = "evcharge_chargers" // a charger's status or health changed (database trigger)
 )
 
 type App struct {
@@ -49,6 +62,9 @@ type App struct {
 	Scheduler  *jobs.Scheduler
 	Payments   *payments.Service
 	Auth       *auth.Store
+	Node       *cluster.Node
+	// Changes fires when a charger changes anywhere in the cluster.
+	Changes *Signal
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, workers int) (*App, error) {
@@ -69,6 +85,9 @@ func New(ctx context.Context, pool *pgxpool.Pool, workers int) (*App, error) {
 	a.Payments = &payments.Service{DB: pool}
 	a.Auth = &auth.Store{DB: pool}
 	registerGauges(pool)
+	a.Changes = &Signal{}
+	a.Node = cluster.NewNode(pool)
+	a.wireCluster()
 	a.Workers = jobs.NewPool(pool, workers)
 	a.registerHandlers()
 	a.Scheduler = &jobs.Scheduler{DB: pool, Specs: a.periodic()}
@@ -114,11 +133,156 @@ func (a *App) Run(ctx context.Context) {
 		slog.Error("ensure partitions", "err", err)
 	}
 	var wg sync.WaitGroup
-	for _, f := range []func(context.Context){a.Ingestor.Run, a.Simulator.Run, a.Workers.Run, a.Scheduler.Run} {
+	// The simulator isn't in this list: only the cluster leader runs it
+	// (see wireCluster), so several instances don't triple the telemetry.
+	for _, f := range []func(context.Context){a.Ingestor.Run, a.Node.Run, a.Workers.Run, a.Scheduler.Run} {
 		wg.Add(1)
 		go func(f func(context.Context)) { defer wg.Done(); f(ctx) }(f)
 	}
 	wg.Wait()
+}
+
+// wireCluster connects this instance to the others through Postgres.
+//
+//   - The leader runs the charger simulator. Its readings are stored by its
+//     ingestor, which then publishes each batch; the other instances add
+//     them to their live view, so every instance's dashboard shows the
+//     same chargers.
+//   - Fault injection may arrive at any instance and is published to all;
+//     whichever leads applies it.
+//   - Charger changes (a database trigger) wake every live stream.
+func (a *App) wireCluster() {
+	n := a.Node
+	n.OnLeader = a.Simulator.Run
+	n.OnResync = a.Changes.Fire
+	n.Metrics = OwnMetrics
+	a.Ingestor.Publish = func(batch []telemetry.Reading) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, chunk := range encodeReadings(n.ID, batch) {
+			if err := n.Publish(ctx, ChanReadings, chunk); err != nil {
+				slog.Warn("publish readings", "err", err)
+				return
+			}
+		}
+	}
+	n.Listen(ChanReadings, func(payload string) {
+		from, rs, err := decodeReadings(payload)
+		if err != nil {
+			slog.Warn("bad readings notification", "err", err)
+			return
+		}
+		if from != n.ID { // our own readings are already in Live
+			a.Live.Apply(rs)
+		}
+	})
+	n.Listen(ChanFaults, func(payload string) {
+		var f struct {
+			ChargerID int     `json:"charger_id"`
+			Seconds   float64 `json:"seconds"`
+		}
+		if json.Unmarshal([]byte(payload), &f) != nil {
+			return
+		}
+		if f.Seconds > 0 {
+			a.Simulator.Overheat(f.ChargerID, time.Duration(f.Seconds*float64(time.Second)))
+		} else {
+			a.Simulator.Cool(f.ChargerID)
+		}
+	})
+	n.Listen(ChanChargers, func(string) { a.Changes.Fire() })
+}
+
+// Fault makes a charger run hot for d in the simulator, wherever the
+// simulator runs; d = 0 ends a fault.
+func (a *App) Fault(ctx context.Context, chargerID int, d time.Duration) error {
+	return a.Node.Publish(ctx, ChanFaults, map[string]any{"charger_id": chargerID, "seconds": d.Seconds()})
+}
+
+// Readings travel as {"from": node, "r": [[charger, unix ms, kW, °C, status], ...]}
+// in chunks that stay under NOTIFY's 8000-byte payload limit.
+func encodeReadings(from string, batch []telemetry.Reading) []string {
+	var out []string
+	var b strings.Builder
+	start := func() { b.Reset(); fmt.Fprintf(&b, `{"from":%q,"r":[`, from) }
+	start()
+	n := 0
+	for _, r := range batch {
+		item := fmt.Sprintf("[%d,%d,%.1f,%.1f,%d]", r.ChargerID, r.TS.UnixMilli(), r.PowerKW, r.TempC, r.Status)
+		if n > 0 && b.Len()+len(item)+3 > 7500 {
+			b.WriteString("]}")
+			out = append(out, b.String())
+			start()
+			n = 0
+		}
+		if n > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(item)
+		n++
+	}
+	if n > 0 {
+		b.WriteString("]}")
+		out = append(out, b.String())
+	}
+	return out
+}
+
+func decodeReadings(payload string) (string, []telemetry.Reading, error) {
+	var msg struct {
+		From string       `json:"from"`
+		R    [][5]float64 `json:"r"`
+	}
+	if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+		return "", nil, err
+	}
+	rs := make([]telemetry.Reading, len(msg.R))
+	for i, x := range msg.R {
+		rs[i] = telemetry.Reading{ChargerID: int(x[0]), TS: time.UnixMilli(int64(x[1])),
+			PowerKW: x[2], TempC: x[3], Status: int16(x[4])}
+	}
+	return msg.From, rs, nil
+}
+
+// Signal is a broadcast: every goroutine waiting on Wait wakes when Fire
+// is called. (A channel is closed and replaced, since a closed channel is
+// the one thing all receivers see.)
+type Signal struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (s *Signal) Wait() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch == nil {
+		s.ch = make(chan struct{})
+	}
+	return s.ch
+}
+
+func (s *Signal) Fire() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch != nil {
+		close(s.ch)
+	}
+	s.ch = make(chan struct{})
+}
+
+// SharedGaugePrefix marks gauges read from the database: every instance
+// reports the same value, so cluster totals take one copy, not the sum.
+const SharedGaugePrefix = "evcharge_jobs_queued"
+
+// OwnMetrics is this process's metrics plus two process facts, as sent in
+// the cluster heartbeat.
+func OwnMetrics() map[string]float64 {
+	m := metrics.Default.Snapshot()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	m["process_goroutines"] = float64(runtime.NumGoroutine())
+	m["process_heap_bytes"] = float64(mem.HeapAlloc)
+	return m
 }
 
 func (a *App) registerHandlers() {
@@ -223,6 +387,10 @@ func (a *App) registerHandlers() {
 		_, err = a.Auth.PruneExpired(ctx)
 		return err
 	})
+	w.Handle(JobPruneLimits, func(ctx context.Context, j *jobs.Job) error {
+		_, err := (&ratelimit.PGStore{DB: a.DB}).Prune(ctx, 10*time.Minute)
+		return err
+	})
 	w.Handle(payments.JobProcessEvent, func(ctx context.Context, j *jobs.Job) error {
 		var p struct {
 			EventID string `json:"event_id"`
@@ -265,6 +433,7 @@ func (a *App) periodic() []jobs.Periodic {
 		{Name: JobRollupMinute, Every: time.Minute, Fire: single(JobRollupMinute, jobs.PriorityLow)},
 		{Name: JobRollupHour, Every: 10 * time.Minute, Fire: single(JobRollupHour, jobs.PriorityLow)},
 		{Name: JobEnsurePart, Every: time.Hour, Fire: single(JobEnsurePart, jobs.PriorityLow)},
+		{Name: JobPruneLimits, Every: 10 * time.Minute, Fire: single(JobPruneLimits, jobs.PriorityLow)},
 		{Name: "nightly", Every: 24 * time.Hour, Offset: 5 * time.Minute,
 			Fire: func(ctx context.Context, tx pgx.Tx, slot time.Time) error {
 				_, _, err := jobs.StartWorkflowTx(ctx, tx, "nightly", NightlyTasks(slot.AddDate(0, 0, -1)))

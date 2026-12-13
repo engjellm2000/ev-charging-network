@@ -1,9 +1,12 @@
 package ratelimit
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"evcharge/internal/testdb"
 )
 
 func TestBucketBurstThenRefill(t *testing.T) {
@@ -53,5 +56,43 @@ func TestClientIPIgnoresForwardedHeaderByDefault(t *testing.T) {
 	// "1.2.3.4" was written by the client and could be anything.
 	if got := ClientIP(r, true); got != "10.0.0.1" {
 		t.Fatalf("trusted proxy: got %s", got)
+	}
+}
+
+// Two limiters stand in for two app instances. With the Postgres store
+// they draw from one bucket, so the burst is shared, not doubled.
+func TestPGStoreIsShared(t *testing.T) {
+	pool := testdb.Open(t, "ratelimit")
+	store := &PGStore{DB: pool}
+	a := New(1, 3).Named("shared_test")
+	b := New(1, 3).Named("shared_test")
+	a.Store, b.Store = store, store
+	ctx := context.Background()
+	allowed := 0
+	for i := 0; i < 6; i++ {
+		l := a
+		if i%2 == 1 {
+			l = b
+		}
+		if ok, _ := l.AllowCtx(ctx, "1.2.3.4"); ok {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Fatalf("allowed %d of 6 across two instances, want 3 (the burst)", allowed)
+	}
+	ok, wait := a.AllowCtx(ctx, "1.2.3.4")
+	if ok || wait <= 0 || wait > time.Second {
+		t.Fatalf("empty bucket: ok=%v wait=%v", ok, wait)
+	}
+	if ok, _ := a.AllowCtx(ctx, "5.6.7.8"); !ok {
+		t.Fatal("another key has its own bucket")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if ok, _ := b.AllowCtx(ctx, "1.2.3.4"); !ok {
+		t.Fatal("bucket should have refilled one token after a second")
+	}
+	if n, err := store.Prune(ctx, 0); err != nil || n == 0 {
+		t.Fatalf("prune: %d, %v", n, err)
 	}
 }

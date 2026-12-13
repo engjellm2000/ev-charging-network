@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"evcharge/internal/auth"
@@ -91,7 +92,18 @@ func (m *MockProvider) submit(w http.ResponseWriter, r *http.Request) {
 	ev.Data.Currency = p.Currency
 	body, _ := json.Marshal(ev)
 	go m.deliver(body) // providers send webhooks asynchronously
-	http.Redirect(w, r, fmt.Sprintf("%s?trip=%d&checkout=%s", m.ReturnURL, p.TripID, result), http.StatusSeeOther)
+	ret := m.ReturnURL
+	if q := r.URL.Query().Get("return"); SafeReturnPath(q) {
+		ret = q // e.g. the phone view, which sent the driver here
+	}
+	http.Redirect(w, r, fmt.Sprintf("%s?trip=%d&checkout=%s", ret, p.TripID, result), http.StatusSeeOther)
+}
+
+// SafeReturnPath accepts only a path on this site ("/drive/"), never
+// another host ("//evil.example", "https://..."), so the checkout can't be
+// used to send people elsewhere.
+func SafeReturnPath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.ContainsAny(p, "\\?#\r\n")
 }
 
 // deliver posts the event with retries, then posts it once more to

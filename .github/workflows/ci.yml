@@ -37,7 +37,7 @@ jobs:
       - name: Test (with the race detector)
         run: go test -race -count=1 ./...
       - name: Dashboard script parses
-        run: node --check web/static/app.js
+        run: for f in web/static/app.js web/static/drive/drive.js web/static/drive/sw.js; do node --check "$f"; done
 
   image:
     runs-on: ubuntu-latest

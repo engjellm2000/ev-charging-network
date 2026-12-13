@@ -556,12 +556,27 @@ const stat = (v, label, cls = "") => `<div class="${cls}">${v}<small>${label}</s
 const fmtMs = (s) => (s == null ? "–" : s >= 1 ? `${s.toFixed(1)} s` : `${Math.round(s * 1000)} ms`);
 const notLive = (k) => !k.includes('route="GET /api/live"');
 
+const ago = (s) => (s > 3600 ? `${(s / 3600).toFixed(1)} h` : s > 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
+
 async function loadSystem() {
   const h = await api("/api/ops/health");
   const cur = h.metrics, now = new Date(h.now).getTime();
   const sys = (S.sys ||= { prev: null, hist: [] });
-  const prev = sys.prev;
-  sys.prev = { m: cur, t: now };
+  const nodes = h.instances || [];
+  $("#sys-nodes").innerHTML = `<table class="grid"><tr><th>Instance</th><th>Role</th><th>Up for</th><th>Requests</th><th>Server errors</th><th>Heap</th><th>Goroutines</th></tr>`
+    + nodes.map((n) => `<tr><td>${esc(n.id)}${n.this ? " <small>(answering this page)</small>" : ""}</td>
+        <td>${n.leader ? "leader: runs the charger simulator" : "follower"}</td>
+        <td>${ago((now - new Date(n.started_at).getTime()) / 1000)}</td>
+        <td class="num">${n.requests.toLocaleString()}</td><td class="num">${n.errors.toLocaleString()}</td>
+        <td class="num">${n.heap_mb.toFixed(0)} MB</td><td class="num">${n.goroutines}</td></tr>`).join("")
+    + `</table>` + (nodes.some((n) => n.leader) ? "" : `<p class="note bad">No instance is leading right now, so no telemetry is arriving.</p>`);
+
+  // Totals are sums over instances. If an instance joined or left since
+  // the last poll, the difference would count its whole history (or go
+  // negative), so start over from this sample.
+  const ids = nodes.map((n) => n.id).sort().join(",");
+  const prev = sys.prev && sys.prev.ids === ids ? sys.prev : null;
+  sys.prev = { m: cur, t: now, ids };
   if (!prev) { $("#sys-http").innerHTML = `<p class="note">Collecting a first sample…</p>`; return; }
   const dt = Math.max(0.5, (now - prev.t) / 1000), p = prev.m;
   const d = (name, keep) => msum(cur, name, keep) - msum(p, name, keep);
@@ -597,13 +612,10 @@ async function loadSystem() {
 
   const pool = (s) => msum(cur, "evcharge_db_pool_connections", (k) => lbl(k, "state") === s);
   const waits = rate("evcharge_db_pool_empty_acquires_total");
-  const up = (now - new Date(h.started_at).getTime()) / 1000;
   $("#sys-db").innerHTML = stat(`${pool("acquired")} of ${pool("max")}`, "database connections in use", pool("acquired") >= pool("max") ? "meh" : "")
     + stat(waits.toFixed(1), "waits for a free connection per second", waits > 1 ? "meh" : "")
     + stat(rate("evcharge_telemetry_readings_total").toFixed(0), "charger readings stored per second")
-    + stat(h.goroutines.toLocaleString(), "goroutines")
-    + stat(`${h.heap_mb.toFixed(0)} MB`, "heap")
-    + stat(up > 3600 ? `${(up / 3600).toFixed(1)} h` : `${Math.round(up / 60)} min`, "up for");
+    + stat(nodes.length, nodes.length === 1 ? "instance running" : "instances running");
 
   sys.hist.push({ t: now, reqs, p95: (p95 || 0) * 1000, pool: pool("acquired") });
   if (sys.hist.length > 120) sys.hist.shift();

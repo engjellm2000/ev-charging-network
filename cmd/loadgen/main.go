@@ -13,15 +13,16 @@
 // sessions directly; signing in through /api/login would make it a bcrypt
 // benchmark and run into the login rate limit.
 //
-// The server must run with -mock-payments (the drivers pay through MockPay)
-// and -ops-addr (loadgen reads /metrics there):
+// The server must run with -mock-payments (the drivers pay through MockPay).
+// Server-side figures come from /api/ops/health, read with an operator
+// session, which sums the counters of every instance; that works the same
+// for one server and for a cluster behind a proxy:
 //
-//	evcharge serve -addr 127.0.0.1:8090 -mock-payments -ops-addr 127.0.0.1:9091
-//	loadgen -url http://127.0.0.1:8090 -ops http://127.0.0.1:9091 -drivers 200 -duration 60s
+//	evcharge serve -addr 127.0.0.1:8090 -mock-payments
+//	loadgen -url http://127.0.0.1:8090 -drivers 200 -duration 60s
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -46,7 +47,6 @@ import (
 
 func main() {
 	base := flag.String("url", "http://127.0.0.1:8090", "app base URL")
-	ops := flag.String("ops", "http://127.0.0.1:9091", "the server's -ops-addr listener, for /metrics")
 	drivers := flag.Int("drivers", 200, "simulated drivers running at once")
 	duration := flag.Duration("duration", 60*time.Second, "how long to run")
 	think := flag.Duration("think", 2*time.Second, "average pause between a driver's actions")
@@ -64,8 +64,10 @@ func main() {
 	fmt.Printf("setting up %d drivers...\n", *drivers)
 	sessions := setupDrivers(ctx, &auth.Store{DB: pool}, *drivers)
 	nodes := fetchNodes(*base)
+	opCookie := operatorSession(ctx, &auth.Store{DB: pool})
 
-	before := scrape(*ops)
+	before, instances := scrape(*base, opCookie)
+	fmt.Printf("%d app instance(s) behind %s\n", instances, *base)
 	r := &run{base: *base, rec: newRecorder(), payRatio: *payRatio, cancelRatio: *cancelRatio,
 		hotspot: *hotspot, think: *think, nodes: nodes, routes: hotRoutes(nodes)}
 	deadline := time.Now().Add(*duration)
@@ -83,8 +85,10 @@ func main() {
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	time.Sleep(3 * time.Second) // let in-flight webhooks and jobs finish before the final scrape
-	after := scrape(*ops)
+	// Let in-flight webhooks and jobs finish, and every instance send a
+	// heartbeat with its final counters (every 3 s), before the last read.
+	time.Sleep(5 * time.Second)
+	after, _ := scrape(*base, opCookie)
 
 	res := r.report(elapsed, before, after)
 	if *out != "" {
@@ -351,26 +355,34 @@ func pctl(ds []time.Duration, p float64) time.Duration {
 // ---- server metrics -------------------------------------------------------
 
 // scrape reads /metrics into "name{labels}" -> value.
-func scrape(base string) map[string]float64 {
-	out := map[string]float64{}
-	resp, err := http.Get(base + "/metrics")
+// operatorSession signs in an existing operator account (made by seed)
+// directly in the database, for reading /api/ops/health.
+func operatorSession(ctx context.Context, st *auth.Store) string {
+	var id int
+	must(st.DB.QueryRow(ctx, `SELECT id FROM drivers WHERE role = 'operator' ORDER BY id LIMIT 1`).Scan(&id))
+	token, _, err := st.CreateSession(ctx, id)
+	must(err)
+	return token
+}
+
+// scrape returns the cluster's summed metrics and how many instances
+// reported them.
+func scrape(base, cookie string) (map[string]float64, int) {
+	req, _ := http.NewRequest(http.MethodGet, base+"/api/ops/health", nil)
+	req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: cookie})
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return out
+		return map[string]float64{}, 0
 	}
 	defer resp.Body.Close()
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" || line[0] == '#' {
-			continue
-		}
-		i := strings.LastIndexByte(line, ' ')
-		if v, err := strconv.ParseFloat(line[i+1:], 64); err == nil {
-			out[line[:i]] = v
-		}
+	var body struct {
+		Metrics   map[string]float64 `json:"metrics"`
+		Instances []json.RawMessage  `json:"instances"`
 	}
-	return out
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&body) != nil {
+		return map[string]float64{}, 0
+	}
+	return body.Metrics, len(body.Instances)
 }
 
 func delta(before, after map[string]float64, prefix string) map[string]float64 {

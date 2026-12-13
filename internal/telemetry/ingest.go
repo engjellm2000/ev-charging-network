@@ -27,6 +27,7 @@ type Live struct {
 	chargers map[int]*liveCharger
 	capacity int
 	smooth   int
+	received int64
 }
 
 type liveCharger struct {
@@ -65,9 +66,25 @@ type transition struct {
 	TempC      float64
 }
 
+// Apply adds readings that another instance ingested. Its alarms are
+// that instance's business, so transitions are only tracked, not raised.
+func (l *Live) Apply(rs []Reading) {
+	for _, r := range rs {
+		l.add(r)
+	}
+}
+
+// Received is the number of readings this instance has seen.
+func (l *Live) Received() int64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.received
+}
+
 func (l *Live) add(r Reading) *transition {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.received++
 	c := l.get(r.ChargerID)
 	c.ring.Push(r)
 	avg := c.tempMA.Add(r.TempC)
@@ -132,6 +149,9 @@ type Ingestor struct {
 	BatchSize  int
 	// OnHealth is called when a charger crosses a temperature threshold.
 	OnHealth func(chargerID int, overheated bool, tempC float64)
+	// Publish, if set, is called with each batch once it is stored, so
+	// other instances can update their live view.
+	Publish func(batch []Reading)
 
 	mu      sync.Mutex
 	written int64
@@ -210,6 +230,9 @@ func (in *Ingestor) write(ctx context.Context, batch []Reading) error {
 		err = copyRows()
 	}
 	if err == nil {
+		if in.Publish != nil {
+			in.Publish(batch)
+		}
 		metricReadings.Add(float64(len(batch)))
 		in.mu.Lock()
 		in.written += int64(len(batch))

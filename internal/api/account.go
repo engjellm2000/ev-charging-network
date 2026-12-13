@@ -26,11 +26,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	// Two limits: per IP (one machine guessing many accounts) and per email
 	// (many machines guessing one account).
-	if ok, wait := s.LoginIPLimit.Allow(ratelimit.ClientIP(r, s.TrustProxy)); !ok {
+	if ok, wait := s.LoginIPLimit.AllowCtx(r.Context(), ratelimit.ClientIP(r, s.TrustProxy)); !ok {
 		ratelimit.TooMany(w, wait)
 		return
 	}
-	if ok, wait := s.LoginIDLimit.Allow(strings.ToLower(strings.TrimSpace(req.Email))); !ok {
+	if ok, wait := s.LoginIDLimit.AllowCtx(r.Context(), strings.ToLower(strings.TrimSpace(req.Email))); !ok {
 		ratelimit.TooMany(w, wait)
 		return
 	}

@@ -8,20 +8,63 @@ import (
 	"sync"
 	"time"
 
-	"evcharge/internal/metrics"
+	"evcharge/internal/app"
+	"evcharge/internal/cluster"
 )
 
 var processStart = time.Now()
 
-// opsHealth feeds the operator's System tab: the raw counters and gauges
-// from the metrics registry, plus a few process facts. The page polls it
-// and turns the change between two polls into rates and percentiles, so
-// the server keeps no history of its own.
+// opsHealth feeds the operator's System tab: counters and gauges summed
+// over every running instance (each reports its own every few seconds),
+// the instances themselves, and a few facts about this process. The page
+// polls it and turns the change between two polls into rates and
+// percentiles, so the server keeps no history of its own.
 func (s *Server) opsHealth(w http.ResponseWriter, r *http.Request) {
-	snap := metrics.Default.Snapshot()
-	for k := range snap {
+	own := app.OwnMetrics()
+	nodes, err := cluster.Instances(r.Context(), s.App.DB)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	total := map[string]float64{}
+	type nodeView struct {
+		cluster.Instance
+		Requests   float64 `json:"requests"`
+		Errors     float64 `json:"errors"`
+		Goroutines float64 `json:"goroutines"`
+		HeapMB     float64 `json:"heap_mb"`
+		This       bool    `json:"this"`
+	}
+	views := make([]nodeView, 0, len(nodes))
+	for _, n := range nodes {
+		v := nodeView{Instance: n, This: n.ID == s.App.Node.ID,
+			Goroutines: n.Metrics["process_goroutines"], HeapMB: n.Metrics["process_heap_bytes"] / (1 << 20)}
+		for k, x := range n.Metrics {
+			if strings.HasPrefix(k, "evcharge_") {
+				total[k] += x
+			}
+			if strings.HasPrefix(k, "evcharge_http_requests_total{") {
+				v.Requests += x
+				if strings.Contains(k, `code="5`) {
+					v.Errors += x
+				}
+			}
+		}
+		views = append(views, v)
+	}
+	if len(nodes) == 0 {
+		total = own // no heartbeat yet (just started)
+	}
+	// The queue gauge is read from the database, so every instance reports
+	// the same number: take it once instead of summing it.
+	for k, x := range own {
+		if strings.HasPrefix(k, app.SharedGaugePrefix) {
+			total[k] = x
+		}
+	}
+	for k := range total {
 		if !strings.HasPrefix(k, "evcharge_") {
-			delete(snap, k)
+			delete(total, k)
 		}
 	}
 	var mem runtime.MemStats
@@ -31,7 +74,9 @@ func (s *Server) opsHealth(w http.ResponseWriter, r *http.Request) {
 		"started_at": processStart,
 		"goroutines": runtime.NumGoroutine(),
 		"heap_mb":    float64(mem.HeapAlloc) / (1 << 20),
-		"metrics":    snap,
+		"metrics":    total,
+		"instances":  views,
+		"this":       s.App.Node.ID,
 	})
 }
 

@@ -5,12 +5,15 @@
 // request takes one token, and an empty bucket means 429 Too Many Requests.
 // Bursts are allowed and the long-run rate is capped.
 //
-// The limits are per process. With several app instances behind a load
-// balancer each one counts separately; a shared limit would need the
-// buckets in Postgres or Redis.
+// By default the buckets live in this process. With several app instances
+// behind a load balancer each would count separately, so a client could
+// make N times the requests; set Store to a PGStore to share the buckets
+// through Postgres instead.
 package ratelimit
 
 import (
+	"context"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -32,6 +35,9 @@ type Limiter struct {
 	Rate  float64 // tokens per second
 	Burst float64
 
+	// Store, if set, keeps the buckets somewhere shared instead of here.
+	Store Store
+
 	mu      sync.Mutex
 	buckets map[string]*bucket
 	now     func() time.Time
@@ -45,8 +51,40 @@ func New(ratePerSec, burst float64) *Limiter {
 // PerMinute is a convenience for slow limits like logins.
 func PerMinute(n, burst float64) *Limiter { return New(n/60, burst) }
 
-// Allow takes a token for key. If none is left it returns false and how
-// long until one will be.
+// Store holds buckets outside the process. Take must refill and take a
+// token atomically, the same way Allow does in memory.
+type Store interface {
+	Take(ctx context.Context, key string, rate, burst float64) (ok bool, wait time.Duration, err error)
+}
+
+// AllowCtx is Allow using the shared Store when there is one. If the store
+// fails, the request is let through: a database hiccup shouldn't lock
+// every user out, and the database being down fails the request anyway.
+func (l *Limiter) AllowCtx(ctx context.Context, key string) (bool, time.Duration) {
+	if l.Store == nil {
+		return l.Allow(key)
+	}
+	ok, wait, err := l.Store.Take(ctx, l.label()+":"+key, l.Rate, l.Burst)
+	if err != nil {
+		metricStoreErrors.Inc(l.label())
+		slog.WarnContext(ctx, "rate limit store failed; allowing request", "limiter", l.label(), "err", err)
+		return true, 0
+	}
+	if !ok {
+		metricLimited.Inc(l.label())
+	}
+	return ok, wait
+}
+
+func (l *Limiter) label() string {
+	if l.Name == "" {
+		return "unnamed"
+	}
+	return l.Name
+}
+
+// Allow takes a token for key from the in-memory buckets. If none is left
+// it returns false and how long until one will be.
 func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -65,11 +103,7 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 		return true, 0
 	}
 	wait := time.Duration((1 - b.tokens) / l.Rate * float64(time.Second))
-	name := l.Name
-	if name == "" {
-		name = "unnamed"
-	}
-	metricLimited.Inc(name)
+	metricLimited.Inc(l.label())
 	return false, wait
 }
 
@@ -124,7 +158,7 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 func (l *Limiter) Middleware(keyFn func(*http.Request) string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if key := keyFn(r); key != "" {
-			if ok, wait := l.Allow(key); !ok {
+			if ok, wait := l.AllowCtx(r.Context(), key); !ok {
 				TooMany(w, wait)
 				return
 			}
@@ -141,7 +175,11 @@ func TooMany(w http.ResponseWriter, wait time.Duration) {
 	_, _ = w.Write([]byte(`{"error":"too many requests; try again in a moment"}`))
 }
 
-var metricLimited = metrics.NewCounter("evcharge_rate_limited_total", "Requests refused with 429, by limiter.", "limiter")
+var (
+	metricLimited     = metrics.NewCounter("evcharge_rate_limited_total", "Requests refused with 429, by limiter.", "limiter")
+	metricStoreErrors = metrics.NewCounter("evcharge_rate_limit_store_errors_total",
+		"Shared rate-limit lookups that failed (the request was allowed).", "limiter")
+)
 
 // Named sets the limiter's name for metrics and returns it.
 func (l *Limiter) Named(name string) *Limiter { l.Name = name; return l }

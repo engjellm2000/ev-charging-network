@@ -70,3 +70,51 @@ func TestPathTimesAddUp(t *testing.T) {
 		t.Fatalf("edge sum %.3f != path minutes %.3f", sum, p.Minutes)
 	}
 }
+
+// On a map with one-way roads, a reverse tree's time from v to dst must be
+// the forward search's time from v to dst, and its path must be drivable.
+func TestReverseTreeMatchesForward(t *testing.T) {
+	g := GenerateGrid(DefaultGrid)
+	// Make some streets one-way by dropping one direction.
+	for u := range g.Adj {
+		if u%3 == 0 && len(g.Adj[u]) > 1 {
+			g.Adj[u] = g.Adj[u][1:]
+		}
+	}
+	rng := rand.New(rand.NewSource(5))
+	n := len(g.Nodes)
+	for i := 0; i < 20; i++ {
+		dst := rng.Intn(n)
+		rev := g.CachedTreeTo(dst)
+		for j := 0; j < 20; j++ {
+			src := rng.Intn(n)
+			fwd := g.DijkstraAll(src)
+			if math.Abs(fwd.Minutes[dst]-rev.Minutes[src]) > 1e-9 && !(math.IsInf(fwd.Minutes[dst], 1) && math.IsInf(rev.Minutes[src], 1)) {
+				t.Fatalf("%d→%d: forward %v min, reverse %v min", src, dst, fwd.Minutes[dst], rev.Minutes[src])
+			}
+			p, err := rev.PathFrom(src)
+			if err != nil {
+				continue // unreachable both ways, checked above
+			}
+			if p.Nodes[0] != src || p.Nodes[len(p.Nodes)-1] != dst {
+				t.Fatalf("path runs %d→%d, want %d→%d", p.Nodes[0], p.Nodes[len(p.Nodes)-1], src, dst)
+			}
+			total := 0.0
+			for k := 0; k+1 < len(p.Nodes); k++ {
+				best := math.Inf(1)
+				for _, e := range g.Adj[p.Nodes[k]] {
+					if e.To == p.Nodes[k+1] {
+						best = math.Min(best, e.Minutes())
+					}
+				}
+				if math.IsInf(best, 1) {
+					t.Fatalf("path uses %d→%d, which is not a road in that direction", p.Nodes[k], p.Nodes[k+1])
+				}
+				total += best
+			}
+			if math.Abs(total-p.Minutes) > 1e-6 {
+				t.Fatalf("path edges add up to %v min, tree says %v", total, p.Minutes)
+			}
+		}
+	}
+}

@@ -77,6 +77,7 @@ button, input, select { font: inherit; color: inherit; }
 .tab { padding: 16px 20px 40px; overflow-y: auto; flex: 1; }
 h2.sub { font: 600 18px var(--cond); margin: 26px 0 8px; }
 .note { color: var(--ink-2); margin: 0 0 14px; max-width: 60ch; }
+.note.bad { color: var(--hot); font-weight: 600; }
 
 label { display: block; font-weight: 500; margin: 10px 0; }
 input[type=email], input[type=password] { display: block; width: 100%; margin-top: 4px; padding: 7px 8px; border: 1px solid var(--rule); background: #fff; border-radius: 3px; }

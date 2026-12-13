@@ -274,7 +274,8 @@ func LoadSchedule(ctx context.Context, q jobs.DBTX, from, to time.Time, excludeT
 		SELECT charger_id, lower(slot), upper(slot) FROM bookings
 		WHERE status IN ('pending_payment', 'confirmed')
 		  AND slot && tstzrange($1, $2, '[)')
-		  AND (trip_id IS NULL OR trip_id <> $3)`, from, to, excludeTrip)
+		  AND (trip_id IS NULL OR trip_id <> $3)
+		ORDER BY charger_id, lower(slot)`, from, to, excludeTrip)
 	if err != nil {
 		return nil, err
 	}

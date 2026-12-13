@@ -34,7 +34,9 @@ func (e Edge) Minutes() float64 { return e.LengthKm / e.SpeedKmh * 60 }
 type Graph struct {
 	// Shortest-path trees from fixed sources (see CachedTree).
 	cacheMu sync.Mutex
-	trees   map[int]*cachedTree
+	trees   map[int]*cachedTree // from a source (CachedTree)
+	toTrees map[int]*cachedTree // to a destination (CachedTreeTo)
+	rev     [][]Edge            // edges reversed, built on first use
 
 	Nodes    []Node
 	Adj      [][]Edge
@@ -44,7 +46,7 @@ type Graph struct {
 // AddEdge adds one directed edge.
 func (g *Graph) AddEdge(e Edge) {
 	g.cacheMu.Lock()
-	g.trees = nil // cached trees are stale once the graph changes
+	g.trees, g.toTrees, g.rev = nil, nil, nil // stale once the graph changes
 	g.cacheMu.Unlock()
 	g.Adj[e.From] = append(g.Adj[e.From], e)
 	if e.SpeedKmh > g.MaxSpeed {

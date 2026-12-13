@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,11 +48,15 @@ type Server struct {
 	stop shutdown
 	feed liveFeed
 
+	placesOnce sync.Once
+	placesJSON []byte
+
 	// Rate limits. Created by Routes if nil.
 	APILimit     *ratelimit.Limiter // every API call, per user or IP
 	LoginIPLimit *ratelimit.Limiter // login attempts per IP
 	LoginIDLimit *ratelimit.Limiter // login attempts per email (stops spraying one account from many IPs)
 	HeavyLimit   *ratelimit.Limiter // expensive calls: planning, the lab, workflows
+	LimitStore   ratelimit.Store    // shared buckets for all limiters (nil: per process)
 }
 
 // Routes builds the handler. Access levels:
@@ -76,10 +81,15 @@ func (s *Server) Routes() http.Handler {
 	if s.HeavyLimit == nil {
 		s.HeavyLimit = ratelimit.PerMinute(30, 10).Named("heavy")
 	}
+	if s.LimitStore != nil {
+		for _, l := range []*ratelimit.Limiter{s.APILimit, s.LoginIPLimit, s.LoginIDLimit, s.HeavyLimit} {
+			l.Store = s.LimitStore
+		}
+	}
 	user, op := auth.RequireUser, auth.RequireOperator
 	heavy := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if ok, wait := s.HeavyLimit.Allow(s.clientKey(r)); !ok {
+			if ok, wait := s.HeavyLimit.AllowCtx(r.Context(), s.clientKey(r)); !ok {
 				ratelimit.TooMany(w, wait)
 				return
 			}
@@ -94,6 +104,7 @@ func (s *Server) Routes() http.Handler {
 
 	handle(m, "GET /api/graph", s.graph)
 	handle(m, "GET /api/stations", s.stations)
+	handle(m, "GET /api/places", s.places)
 	handle(m, "GET /api/live", s.live)
 	handle(m, "GET /api/drivers", op(s.drivers))
 
@@ -362,6 +373,52 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	places := json.RawMessage("[]")
 	_ = s.App.DB.QueryRow(r.Context(), `SELECT name, source, places FROM road_map`).Scan(&name, &source, &places)
 	writeJSON(w, 200, map[string]any{"nodes": g.Nodes, "edges": edges, "name": name, "source": source, "places": places})
+}
+
+// places lists the map's named places with the road node nearest to each,
+// so a phone can offer "from" and "to" by name without downloading the
+// whole road graph.
+func (s *Server) places(w http.ResponseWriter, r *http.Request) {
+	s.placesOnce.Do(func() {
+		var raw []struct {
+			Name string  `json:"name"`
+			Kind string  `json:"kind"`
+			X    float64 `json:"x"`
+			Y    float64 `json:"y"`
+		}
+		var body []byte
+		if err := s.App.DB.QueryRow(r.Context(), `SELECT places FROM road_map`).Scan(&body); err == nil {
+			_ = json.Unmarshal(body, &raw)
+		}
+		rank := map[string]int{"city": 0, "town": 1}
+		type place struct {
+			Name string `json:"name"`
+			Kind string `json:"kind"`
+			Node int    `json:"node"`
+		}
+		out := make([]place, 0, len(raw))
+		for _, p := range raw {
+			out = append(out, place{p.Name, p.Kind, s.App.Graph.Nearest(p.X, p.Y)})
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			ri, ok := rank[out[i].Kind]
+			if !ok {
+				ri = 2
+			}
+			rj, ok := rank[out[j].Kind]
+			if !ok {
+				rj = 2
+			}
+			if ri != rj {
+				return ri < rj
+			}
+			return out[i].Name < out[j].Name
+		})
+		s.placesJSON, _ = json.Marshal(out)
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(s.placesJSON)
 }
 
 func hasEdge(g *roadgraph.Graph, a, b int) bool {
@@ -669,7 +726,10 @@ func (s *Server) faultNextStop(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	for _, st := range t.Plan.Stops {
 		if st.End.After(now) {
-			s.App.Simulator.Overheat(st.ChargerID, 4*time.Minute)
+			if err := s.App.Fault(r.Context(), st.ChargerID, 4*time.Minute); err != nil {
+				fail(w, err)
+				return
+			}
 			writeJSON(w, 200, map[string]any{"charger_id": st.ChargerID, "station": st.StationName,
 				"message": "charger is heating up; telemetry should flag it within ~30-40 s"})
 			return
@@ -686,7 +746,10 @@ func (s *Server) overheat(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.App.Simulator.Overheat(int(id), 4*time.Minute)
+	if err := s.App.Fault(r.Context(), int(id), 4*time.Minute); err != nil {
+		fail(w, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"charger_id": id, "heating_for": "4m"})
 }
 
@@ -696,7 +759,10 @@ func (s *Server) cool(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.App.Simulator.Cool(int(id))
+	if err := s.App.Fault(r.Context(), int(id), 0); err != nil {
+		fail(w, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"charger_id": id})
 }
 
@@ -729,6 +795,13 @@ type liveFeed struct {
 	at      time.Time
 	data    []stationView
 	streams map[string]int
+}
+
+// invalidate forces the next stations call to reload.
+func (f *liveFeed) invalidate() {
+	f.mu.Lock()
+	f.data = nil
+	f.mu.Unlock()
 }
 
 const maxStreamsPerIP = 4
@@ -771,7 +844,8 @@ func (f *liveFeed) stations(ctx context.Context, load func(context.Context) ([]s
 	return data, nil
 }
 
-// live streams charger status every 2 s as server-sent events.
+// live streams charger status as server-sent events: every 2 s, and at
+// once when any instance reports a charger change.
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -795,7 +869,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		}
 		body, _ := json.Marshal(map[string]any{
 			"at": time.Now(), "stations": st, "telemetry": s.App.Live.Statuses(),
-			"rows_written": s.App.Ingestor.Written(),
+			"rows_written": s.App.Live.Received(),
 		})
 		if _, err := w.Write([]byte("data: " + string(body) + "\n\n")); err != nil {
 			return
@@ -807,6 +881,8 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		case <-s.stop.ch: // server is shutting down; the browser reconnects elsewhere
 			return
 		case <-t.C:
+		case <-s.App.Changes.Wait():
+			s.feed.invalidate()
 		}
 	}
 }

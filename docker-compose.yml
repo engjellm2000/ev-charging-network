@@ -5,6 +5,11 @@
 # also builds and starts the app on http://localhost:8080. Seed it once with
 # `docker compose run --rm app seed -credentials -`, which prints the demo
 # logins.
+#
+# Several instances behind a proxy: `docker compose --profile cluster up -d
+# --build` starts three app nodes and nginx on http://localhost:8088, all on
+# the same database. `--scale node=N` picks another count. Seed first (as
+# above, or with `go run ./cmd/evcharge seed` against port 5433).
 services:
   db:
     image: postgres:17
@@ -37,10 +42,38 @@ services:
       # METRICS_TOKEN: ...   (lets Prometheus scrape /metrics from outside)
     # A local demo, so MockPay is on: anyone who can reach it can "pay".
     # Drop -mock-payments and set the payment variables above for real use.
-    command: ["serve", "-public-url", "http://localhost:8080", "-drain", "2s", "-mock-payments"]
+    command: ["serve", "-drain", "2s", "-mock-payments"]
     ports:
       - "127.0.0.1:8080:8080"
     stop_grace_period: 40s
+
+  node:
+    profiles: ["cluster"]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # CLUSTER_DATABASE_URL points the nodes at another database, e.g. a
+      # scratch one for load tests.
+      DATABASE_URL: ${CLUSTER_DATABASE_URL:-postgres://ev:ev@db:5432/ev?sslmode=disable}
+      LOG_FORMAT: json
+    # -trust-proxy: client addresses come from nginx's X-Forwarded-For.
+    command: ["serve", "-trust-proxy", "-drain", "2s", "-mock-payments"]
+    deploy:
+      replicas: 3
+    stop_grace_period: 40s
+
+  proxy:
+    profiles: ["cluster"]
+    image: nginx:1.27-alpine
+    depends_on:
+      node:
+        condition: service_healthy
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:8088:80"
 
 volumes:
   evdata:

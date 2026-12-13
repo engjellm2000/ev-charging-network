@@ -120,7 +120,9 @@
     </section>
 
     <section class="tab" id="tab-system" hidden>
-      <p class="note">Live from the server's metrics, updated every 3 seconds. Rates and percentiles cover the time since the previous update.</p>
+      <p class="note">Live from the server's metrics, updated every 3 seconds. Figures are totals over every running instance. Rates and percentiles cover the time since the previous update.</p>
+      <h2 class="sub">Instances</h2>
+      <div id="sys-nodes"></div>
       <h2 class="sub">Requests</h2>
       <div class="counts" id="sys-http"></div>
       <div id="sys-http-chart"></div>
@@ -131,7 +133,7 @@
       <h2 class="sub">Database and process</h2>
       <div class="counts" id="sys-db"></div>
       <div id="sys-db-chart"></div>
-      <p class="note">Prometheus can scrape the same numbers from <code>/metrics</code>.</p>
+      <p class="note">Prometheus can scrape each instance's own numbers from <code>/metrics</code>.</p>
     </section>
 
     <section class="tab" id="tab-audit" hidden>

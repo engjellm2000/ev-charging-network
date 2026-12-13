@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F3B8C">
+<title>Chargeway: on the road</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="drive.css">
+</head>
+<body>
+<header class="top">
+  <span class="brand">Chargeway</span>
+  <span class="conn" id="conn" role="status">Connecting…</span>
+</header>
+
+<main id="main">
+  <p class="offline" id="offline" hidden></p>
+
+  <section id="v-login" hidden>
+    <h1>Sign in</h1>
+    <p class="lead">Your charging stops, live, on your phone.</p>
+    <form id="login-form" class="form">
+      <label>Email <input type="email" name="email" autocomplete="username" required></label>
+      <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+      <button class="btn" type="submit">Sign in</button>
+      <p class="err" id="login-err" role="alert"></p>
+    </form>
+  </section>
+
+  <section id="v-plan" hidden>
+    <h1>Where are you going?</h1>
+    <form id="plan-form" class="form">
+      <label>From <input name="from" list="places" autocomplete="off" required placeholder="Town or village"></label>
+      <label>To <input name="to" list="places" autocomplete="off" required placeholder="Town or village"></label>
+      <label><span class="row">Battery now <output id="soc-out">35%</output></span>
+        <input type="range" name="soc" min="10" max="100" step="5" value="35">
+      </label>
+      <button class="btn" type="submit" id="plan-btn">Plan and book stops</button>
+      <p class="err" id="plan-err" role="alert"></p>
+    </form>
+    <datalist id="places"></datalist>
+  </section>
+
+  <section id="v-trip" hidden>
+    <div class="detour" id="detour" role="alert" hidden>
+      <h2>Your stop changed</h2>
+      <p id="detour-text"></p>
+      <button class="btn-plain" id="detour-ok" type="button">Got it</button>
+    </div>
+
+    <article class="sign" id="sign" aria-live="polite"></article>
+
+    <div class="pay" id="pay" hidden></div>
+
+    <h2 class="sub">Your trip</h2>
+    <ol class="route" id="route"></ol>
+
+    <div class="actions">
+      <button class="btn-plain" id="notify" type="button" hidden>Notify me if a stop changes</button>
+      <button class="btn-plain" id="new-trip" type="button">Plan another trip</button>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <a href="/">Full map</a>
+  <button class="btn-plain" id="logout" type="button" hidden>Sign out</button>
+</footer>
+<script src="drive.js"></script>
+</body>
+</html>

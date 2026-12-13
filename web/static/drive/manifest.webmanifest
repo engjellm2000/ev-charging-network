@@ -1,0 +1,14 @@
+{
+  "name": "Chargeway: on the road",
+  "short_name": "Chargeway",
+  "description": "Your next charging stop, live, and a notice if it changes.",
+  "start_url": "/drive/",
+  "scope": "/drive/",
+  "display": "standalone",
+  "background_color": "#E6ECEA",
+  "theme_color": "#1F3B8C",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

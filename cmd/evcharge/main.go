@@ -32,6 +32,7 @@ import (
 	"evcharge/internal/logx"
 	"evcharge/internal/osm"
 	"evcharge/internal/payments"
+	"evcharge/internal/ratelimit"
 	"evcharge/internal/seed"
 	"evcharge/web"
 )
@@ -130,16 +131,11 @@ func run(ctx context.Context, cmd string, args []string) error {
 		addr := fs.String("addr", envOr("ADDR", "127.0.0.1:8080"), "listen address (or $ADDR)")
 		opsAddr := fs.String("ops-addr", "", "separate listener for /metrics and /debug/pprof, e.g. 127.0.0.1:9090 (keep it private)")
 		workers := fs.Int("workers", 4, "job workers")
-		publicURL := fs.String("public-url", "", "URL the app is reached at (default http://<addr>)")
 		mockPay := fs.Bool("mock-payments", false, "serve the built-in MockPay provider: anyone can mark a checkout paid (development only)")
 		secure := fs.Bool("secure-cookies", false, "mark the session cookie Secure (use behind HTTPS)")
 		trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For (only behind your own proxy)")
 		drain := fs.Duration("drain", 0, "on shutdown, fail /readyz for this long before closing (time for a load balancer to notice)")
 		_ = fs.Parse(args)
-		base := strings.TrimRight(*publicURL, "/")
-		if base == "" {
-			base = "http://" + *addr
-		}
 		// The secret shared with the payment provider. Without one, the mock
 		// provider gets a random secret for this run; a real provider needs
 		// PAYMENT_WEBHOOK_SECRET set.
@@ -160,14 +156,17 @@ func run(ctx context.Context, cmd string, args []string) error {
 		a.Payments.CheckoutBase = os.Getenv("PAYMENT_CHECKOUT_URL")
 		apiSrv := &api.Server{App: a, Static: web.FS, Auth: a.Auth, Payments: a.Payments,
 			WebhookSecret: secret, SecureCookies: *secure, TrustProxy: *trustProxy,
-			MetricsToken: os.Getenv("METRICS_TOKEN")}
+			MetricsToken: os.Getenv("METRICS_TOKEN"), LimitStore: &ratelimit.PGStore{DB: pool}}
 		if *mockPay {
 			// Checkout and return links are relative: MockPay is served by this
 			// same server, so the browser stays on whatever host it used and
 			// keeps its session cookie. The webhook is server to server.
 			a.Payments.CheckoutBase = "/mockpay/"
+			// The webhook goes to this instance's own listener: behind a proxy
+			// the public URL may not be reachable from inside, and any
+			// instance can process any webhook.
 			apiSrv.Mock = &payments.MockProvider{Payments: a.Payments, Secret: secret,
-				WebhookURL: base + "/api/webhooks/payments", ReturnURL: "/"}
+				WebhookURL: selfURL(*addr) + "/api/webhooks/payments", ReturnURL: "/"}
 			slog.Warn("MockPay is on: checkouts are simulated. Turn it off with -mock-payments=false in production.")
 		}
 		srv := &http.Server{Addr: *addr, Handler: apiSrv.Routes(),
@@ -195,6 +194,13 @@ func run(ctx context.Context, cmd string, args []string) error {
 		// claim nothing new.
 		slog.Info("shutting down")
 		apiSrv.BeginShutdown()
+		// Close each connection after its current response. A proxy that
+		// keeps connections open for reuse would otherwise still hold some
+		// when this process exits, and requests it then sends on them go
+		// nowhere: they hang until the proxy times out. With keep-alive off
+		// the proxy opens new connections, which are refused once the
+		// listener closes, and it retries those on another instance.
+		srv.SetKeepAlivesEnabled(false)
 		time.Sleep(*drain)
 		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -230,6 +236,18 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return tw.Flush()
 	}
 	return fmt.Errorf("unknown command %q", cmd)
+}
+
+// selfURL is how this process reaches its own listener.
+func selfURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func envOr(key, def string) string {

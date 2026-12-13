@@ -395,3 +395,30 @@ func TestOpsEndpointsNeedToken(t *testing.T) {
 		t.Fatal("pprof must not be served on the public listener")
 	}
 }
+
+// The phone view picks places by name; each must map to a real road node.
+func TestPlacesHaveNodes(t *testing.T) {
+	e := setup(t)
+	resp, err := http.Get(e.srv.URL + "/api/places")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var places []struct {
+		Name string `json:"name"`
+		Kind string `json:"kind"`
+		Node int    `json:"node"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&places); err != nil {
+		t.Fatal(err)
+	}
+	if len(places) == 0 {
+		t.Skip("seeded map has no named places")
+	}
+	n := len(e.app.Graph.Nodes)
+	for _, p := range places {
+		if p.Name == "" || p.Node < 0 || p.Node >= n {
+			t.Fatalf("bad place %+v", p)
+		}
+	}
+}
