@@ -1,0 +1,223 @@
+# Chargeway: an EV charging network in Go and Postgres
+
+Drivers plan a trip, the planner picks charging stops along the way, and every
+stop is booked in one transaction. Chargers stream telemetry, and when one
+overheats, a background job cancels its bookings and re-plans the affected
+trips from where the car is now.
+
+The four parts depend on each other:
+
+```
+ simulator ──readings──▶ ingestor ──COPY──▶ readings (day partitions) ──▶ minute ──▶ hour ──▶ daily report
+                            │ ring buffers, 30 s moving average                    (job queue, nightly DAG)
+                            ▼
+                   avg temp > 70 °C ──▶ job: charger_overheated (priority 1000)
+                                           │ chargers.health = 'overheated'
+                                           │ cancel live bookings on it
+                                           ▼
+                                        job: replan_trip (priority 500)
+                                           │ locate the car on its plan
+                                           ▼
+ route planner ◀── only healthy chargers (telemetry) + free slots (bookings)
+   │ Dijkstra / A* on the road graph, then a battery-aware search
+   ▼
+ book every stop in ONE transaction ──▶ bookings (exclusion constraint) + expiry jobs
+```
+
+## Run it
+
+You need Go 1.22 or newer and Docker.
+
+```powershell
+docker compose up -d
+```
+
+```powershell
+go build -o bin/evcharge.exe ./cmd/evcharge
+```
+
+```powershell
+./bin/evcharge.exe seed
+```
+
+```powershell
+./bin/evcharge.exe serve
+```
+
+Then open http://127.0.0.1:8080. The database URL defaults to
+`postgres://ev:ev@127.0.0.1:5433/ev` and can be overridden with `DATABASE_URL`.
+
+To see the main flow: click two far-apart points on the map, choose Ava (the
+small battery), keep 35% charge, then click **Plan and book stops**. Next click
+**Make next charger overheat**. Within about 40 seconds the charger turns red,
+its booking is cancelled, and the trip moves to revision 2 with a different
+stop. The Jobs and Audit tabs show each step.
+
+Other commands:
+
+```powershell
+./bin/evcharge.exe lab -n 20
+```
+
+```powershell
+go test ./...
+```
+
+The tests use separate databases (`ev_test_<package>`) and never touch your dev data.
+
+## 1. Booking (SQL)
+
+`internal/db/migrations/0001_core.sql`, `internal/booking/`
+
+```sql
+CONSTRAINT bookings_no_overlap EXCLUDE USING gist (
+    charger_id WITH =, slot WITH &&
+) WHERE (status IN ('pending_payment', 'confirmed'))
+```
+
+* Two live bookings on the same charger can never overlap, whatever the app
+  code does. Slots are half-open `[start, end)`, so back-to-back bookings are
+  allowed. Cancelled and expired rows don't count.
+* `CreateTx` reads the charger `FOR SHARE`, so a concurrent "mark overheated"
+  waits until the booking commits. It inserts in a savepoint, so a clash
+  doesn't break the caller's transaction, and enqueues the 10-minute expiry
+  job **in the same transaction**. Booking and timer commit together or not at all.
+* Audit: a trigger on bookings, chargers and trips writes the old and new
+  rows to `audit_log`. The app tags each transaction with
+  `set_config('app.actor', …)`, so the log says who did it (`api:dashboard`,
+  `job:replan_trip`, …).
+* Migrations are embedded SQL files, applied in order, one transaction each,
+  under an advisory lock.
+
+**The booking lab** (`internal/booking/lab.go`; the *Booking lab* tab or
+`evcharge lab`) races N goroutines for the same slot on a table that has no
+constraint. A typical result:
+
+| strategy | won | double-booked | why |
+|---|---|---|---|
+| naive (READ COMMITTED, check then insert) | 20 | 190 pairs | everyone checks before anyone inserts |
+| repeatable_read | 20 | 190 pairs | snapshots don't stop write skew: nobody updates a shared row |
+| serializable | 1 | 0 | SSI aborts the losers with 40001; they retry and see the winner |
+| for_update (lock the charger row) | 1 | 0 | bookers for one charger take turns |
+| exclusion constraint | 1 | 0 | the index rejects the overlap, and it's the fastest |
+
+## 2. Time series
+
+`internal/telemetry/`, `0002_telemetry.sql`
+
+* **Simulator:** each charger reports power, temperature and status every
+  2 s. Power follows the charger's real bookings plus random walk-ins, and
+  temperature follows power with lag.
+* **Ring buffers:** each charger keeps its last 300 readings (10 minutes) in
+  a fixed-size `Ring[T]`. `MovingAvg` gives an O(1) 30-second temperature
+  average from a running sum. `Window(d)` computes time-based stats (1 min,
+  5 min).
+* **Alarm with hysteresis:** a charger is flagged above 70 °C average and
+  cleared below 50 °C, so a single spike or a value hovering at the line
+  doesn't flap.
+* **Ingestion:** batched `COPY` into `readings` every second.
+* **Partitioning by hand:** `readings` is `PARTITION BY RANGE (ts)` with one
+  table per UTC day (`readings_p20261213`). Partitions are created ahead by a
+  job, and on the fly if a write hits a missing one (SQLSTATE 23514). Retention
+  is `DETACH` + `DROP TABLE`, and only for days the minute rollup has finished.
+* **Rollups:** raw → `readings_minute` → `readings_hour` → `daily_report`.
+  Rollup tables store sums and counts, not averages, so the next level is
+  exact. Each level keeps a watermark and upserts, so runs are idempotent
+  and catch up in bounded chunks.
+
+## 3. Job queue
+
+`internal/jobs/`, `0003_jobs.sql`
+
+* **Claim:** `… ORDER BY priority DESC, run_at FOR UPDATE SKIP LOCKED LIMIT 1`,
+  then mark the job running. N workers claim N different jobs without waiting
+  on each other.
+* **Retries:** exponential backoff (2 s, 4 s … 5 min) plus jitter, up to
+  `max_attempts`, then `dead`. Handlers can return `jobs.Permanent(err)` to
+  skip retries. Panics count as failures.
+* **Priorities:** overheat 1000 > re-plan 500 > booking expiry 100 > rollups 10.
+* **Delayed jobs:** `run_at`. The booking expiry is created with
+  `run_at = created_at + 10 min`.
+* **Dedupe:** a partial unique index on `dedupe_key` for live jobs, so a
+  burst of alarms queues one overheat job per charger and one re-plan per trip.
+* **Wake-ups:** an insert trigger calls `pg_notify('jobs')`. Workers `LISTEN`,
+  and also poll every second in case a notification is missed.
+* **Crash safety:** a reaper puts jobs that have been "running" too long back
+  in the queue. Completion is guarded by `locked_by`.
+* **Scheduler:** periodic jobs fire once per time slot across any number of
+  instances, using a conditional `UPDATE schedules SET last_slot = …`.
+* **Nightly DAG:** tasks declare `After: [...]`. `TopoSort` (Kahn's
+  algorithm) checks the graph for cycles and unknown names, then enqueues
+  the tasks in order with `depends_on` job ids. A job is only claimable once
+  all of its dependencies have succeeded. If one dies, everything downstream
+  is marked `skipped` (a recursive CTE) and the workflow fails.
+
+```
+partitions ─▶ minute ─▶ hour ─▶ report
+                     └─▶ retention          prune_jobs (independent)
+```
+
+## 4. Route planner
+
+`internal/roadgraph/`, `internal/planner/`
+
+* **Road graph:** a made-up 140 × 92 km region. It's a jittered grid of
+  50 km/h roads with 110 km/h highways every 7th row and column. About 18% of
+  local roads are removed for detours, using union-find so the graph stays
+  connected. It's stored in `road_nodes` / `road_edges`.
+* **Dijkstra, then A\*:** both use a hand-written binary heap. Edge weight is
+  travel time. The A* heuristic is straight-line distance at top speed, which
+  never overestimates, so A* returns the same optimum while exploring about
+  35% as many nodes (see `TestAStarMatchesDijkstra`, or the *Compare* button).
+* **Battery limit:** hubs are the origin, the destination and the stations,
+  with one Dijkstra per hub for hub-to-hub drives. A second Dijkstra runs over
+  states `(hub, state of charge in 1% steps, charged here?)`, with elapsed
+  time as the cost.
+  * Drive to another hub only if the energy needed keeps the reserve.
+  * Charge once per visit, to the next 5% level or higher. Charging is at full
+    power up to 80%, then tapers, plus 3 minutes to park and plug in.
+  * The charge step asks the availability snapshot for the **earliest free
+    slot at the computed arrival time** on each healthy charger, waiting up to
+    20 minutes. Busy chargers are avoided, or waited for when that is faster.
+
+## 5. How the parts connect
+
+`internal/trip/`
+
+* **Plan:** only chargers with `status = 'available' AND health = 'ok'`, and
+  only slots free in the bookings snapshot.
+* **Book:** the trip row and every stop's booking (plus each expiry job) go in
+  one transaction. If any insert hits the exclusion constraint, because
+  someone took the slot after the snapshot, everything rolls back and the
+  planner runs again on fresh data, up to 4 times. `TestBookingIsAllOrNothing`
+  shows nothing leaks.
+* **Re-plan:** `Locate` places the car on its plan at the current time (not
+  started, driving toward node *n* with *x*% charge, charging, or arrived).
+  The re-plan keeps what's done and a charge in progress if that booking is
+  still live, cancels later bookings, plans from the car's next node with its
+  estimated charge, books the new stops in a savepoint, and saves the joined
+  plan as the next revision. If no route works, the trip is marked failed
+  with a reason.
+
+## Layout
+
+```
+cmd/evcharge          migrate | seed | serve | lab
+internal/db           pool, embedded migrations, error codes
+internal/booking      booking service, isolation lab
+internal/telemetry    ring buffers, simulator, ingest, partitions, rollups
+internal/jobs         queue, workers, scheduler, DAG
+internal/roadgraph    grid generator, Dijkstra, A*
+internal/planner      battery-aware stop planner, availability schedule
+internal/trip         plan + atomic booking, locate, re-plan, overheat handling
+internal/app          wiring: handlers, schedules, nightly workflow
+internal/api          JSON API + SSE live feed
+web/static            dashboard (plain JS + SVG, embedded in the binary)
+```
+
+## Shortcuts taken on purpose
+
+* No authentication. The audit actor comes from an `X-Actor` header.
+* Payment is a button. There's no payment provider.
+* The car's position is estimated from its plan, not from GPS.
+* Migrations only go forward.

@@ -1,0 +1,511 @@
+"use strict";
+
+// ---------- small helpers ----------
+const $ = (s) => document.querySelector(s);
+const NS = "http://www.w3.org/2000/svg";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const pct = (x) => Math.round(x * 100) + "%";
+const mins = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${Math.round(m)} min`);
+function svg(tag, attrs = {}, parent) {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "Content-Type": "application/json", "X-Actor": "dashboard", ...(opts.headers || {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
+  return data;
+}
+function say(text, kind = "") {
+  const m = $("#msg");
+  m.textContent = text;
+  m.className = kind;
+}
+
+// ---------- state ----------
+const S = {
+  nodes: [], stations: [], telemetry: new Map(), drivers: [],
+  origin: null, dest: null, trip: null, tripTimer: null,
+  selCharger: null, chartTimer: null, layers: {},
+};
+
+// ---------- map ----------
+const map = $("#map");
+
+async function drawMap() {
+  const g = await api("/api/graph");
+  S.nodes = g.nodes;
+  const xs = g.nodes.map((n) => n.x), ys = g.nodes.map((n) => n.y);
+  const minX = Math.min(...xs) - 6, maxX = Math.max(...xs) + 6;
+  const minY = Math.min(...ys) - 16, maxY = Math.max(...ys) + 12; // room for the title and legend
+  map.setAttribute("viewBox", `${minX} ${minY} ${maxX - minX} ${maxY - minY}`);
+  map.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+  const roads = svg("g", {}, map);
+  const local = g.edges.filter((e) => e.Speed < 100), hwy = g.edges.filter((e) => e.Speed >= 100);
+  const line = (e, cls, w, parent) => {
+    const a = S.nodes[e.A], b = S.nodes[e.B];
+    svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: cls, "stroke-width": w }, parent);
+  };
+  // Casing first, fill on top, like a printed atlas.
+  local.forEach((e) => line(e, "road-case", 0.95, roads));
+  local.forEach((e) => line(e, "road", 0.6, roads));
+  hwy.forEach((e) => line(e, "hwy-case", 1.7, roads));
+  hwy.forEach((e) => line(e, "hwy", 1.2, roads));
+
+  S.layers.route = svg("g", {}, map);
+  S.layers.stations = svg("g", {}, map);
+  S.layers.pins = svg("g", {}, map);
+  S.layers.car = svg("g", {}, map);
+
+  map.addEventListener("click", onMapClick);
+}
+
+function svgPoint(evt) {
+  const p = map.createSVGPoint();
+  p.x = evt.clientX; p.y = evt.clientY;
+  return p.matrixTransform(map.getScreenCTM().inverse());
+}
+
+function nearestNode(x, y) {
+  let best = 0, bd = Infinity;
+  for (const n of S.nodes) {
+    const d = (n.x - x) ** 2 + (n.y - y) ** 2;
+    if (d < bd) { bd = d; best = n.id; }
+  }
+  return best;
+}
+
+function onMapClick(evt) {
+  if (evt.target.closest(".station")) return;
+  const p = svgPoint(evt);
+  const id = nearestNode(p.x, p.y);
+  if (S.origin === null || S.dest !== null) {
+    S.origin = id; S.dest = null;
+  } else {
+    S.dest = id;
+  }
+  drawPins();
+  updateForm();
+  switchTab("trip");
+}
+
+function drawPins() {
+  const L = S.layers.pins;
+  L.replaceChildren();
+  const pin = (id, label, color) => {
+    const n = S.nodes[id];
+    const g = svg("g", { class: "endpin" }, L);
+    svg("circle", { cx: n.x, cy: n.y, r: 1.8, fill: color }, g);
+    svg("text", { x: n.x, y: n.y }, g).textContent = label;
+  };
+  if (S.origin !== null) pin(S.origin, "A", "#1C2526");
+  if (S.dest !== null) pin(S.dest, "B", "#1F3B8C");
+}
+
+function placeLabel(id) {
+  const n = S.nodes[id];
+  const near = S.stations.find((s) => Math.hypot(s.x - n.x, s.y - n.y) < 4);
+  return `Junction ${id} (${n.x.toFixed(0)}, ${n.y.toFixed(0)} km)` + (near ? `, near ${near.name}` : "");
+}
+
+// Station markers: plug colour from health and bookings, outer ring from temperature.
+function tempColor(t) {
+  if (t >= 70) return "#C8243B";
+  if (t >= 55) return "#B86E00";
+  if (t >= 40) return "#C9A227";
+  return "#7FA9A1";
+}
+
+function stationState(st) {
+  let hot = false, maxT = 0, busy = 0;
+  for (const c of st.chargers) {
+    const tl = S.telemetry.get(c.id);
+    const t = tl?.temp_avg_30s ?? 0;
+    maxT = Math.max(maxT, t);
+    if (c.health === "overheated" || tl?.overheated) hot = true;
+    if (c.booked_now || (tl?.latest && tl.latest.status === 1)) busy++;
+  }
+  return { hot, maxT, allBusy: busy === st.chargers.length };
+}
+
+function drawStations() {
+  const L = S.layers.stations;
+  L.replaceChildren();
+  for (const st of S.stations) {
+    const { hot, maxT, allBusy } = stationState(st);
+    const g = svg("g", { class: "station" + (S.selStation === st.id ? " sel" : ""), tabindex: 0, role: "button",
+      "aria-label": `${st.name}, ${st.chargers.length} chargers${hot ? ", overheated" : ""}` }, L);
+    if (hot) svg("circle", { class: "alarm", cx: st.x, cy: st.y, r: 1.6 }, g);
+    svg("circle", { class: "heat", cx: st.x, cy: st.y, r: 2.2, stroke: tempColor(maxT), "stroke-width": 0.55 }, g);
+    svg("circle", { class: "plug", cx: st.x, cy: st.y, r: 1.45, "stroke-width": 0.4,
+      fill: hot ? "#C8243B" : allBusy ? "#6B5CA5" : "#0F7A6C" }, g);
+    svg("text", { x: st.x + 2.8, y: st.y + 0.7 }, g).textContent = st.name;
+    const open = () => { S.selStation = st.id; switchTab("chargers"); renderStations(); drawStations();
+      document.getElementById("st-" + st.id)?.scrollIntoView({ block: "nearest" }); };
+    g.addEventListener("click", open);
+    g.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+  }
+}
+
+// ---------- live feed ----------
+function startLive() {
+  const es = new EventSource("/api/live");
+  es.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    S.stations = d.stations;
+    S.telemetry = new Map(d.telemetry.map((t) => [t.charger_id, t]));
+    const hot = d.stations.flatMap((s) => s.chargers).filter((c) => c.health === "overheated").length;
+    const total = d.stations.reduce((a, s) => a + s.chargers.length, 0);
+    $("#live-line").textContent =
+      `${S.stations.length} stations, ${total} chargers` +
+      (hot ? `, ${hot} out of service` : ", all healthy") +
+      `. ${d.rows_written.toLocaleString()} readings stored since start.`;
+    drawStations();
+    if (!$("#tab-chargers").hidden) renderStations();
+  };
+  es.onerror = () => { $("#live-line").textContent = "Lost the live feed. Reconnecting…"; };
+}
+
+// ---------- trip planning ----------
+function updateForm() {
+  $("#origin-label").textContent = S.origin !== null ? placeLabel(S.origin) : "Pick a start on the map";
+  $("#dest-label").textContent = S.dest !== null ? placeLabel(S.dest) : "Pick a destination";
+  const ready = S.origin !== null && S.dest !== null;
+  for (const id of ["#book-btn", "#preview-btn", "#compare-btn"]) $(id).disabled = !ready;
+  $("#map-hint").hidden = ready;
+}
+
+function planBody(dry) {
+  return {
+    driver_id: +$("#driver").value, origin: S.origin, dest: S.dest,
+    start_soc: +$("#soc").value / 100, reserve_soc: +$("#reserve").value / 100, dry_run: dry,
+  };
+}
+
+$("#soc").addEventListener("input", (e) => ($("#soc-out").textContent = e.target.value + "%"));
+$("#reserve").addEventListener("input", (e) => ($("#res-out").textContent = e.target.value + "%"));
+
+$("#trip-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  say("Planning and booking every stop in one transaction…");
+  try {
+    const t = await api("/api/trips", { method: "POST", body: planBody(false) });
+    say(`Booked trip ${t.id}: ${t.bookings.length} charging ${t.bookings.length === 1 ? "stop" : "stops"}. Pay within 10 minutes or the slots are released.`, "ok");
+    showTrip(t);
+    loadTrips();
+  } catch (err) { say(err.message, "err"); }
+});
+
+$("#preview-btn").addEventListener("click", async () => {
+  say("Planning…");
+  try {
+    const { plan } = await api("/api/trips", { method: "POST", body: planBody(true) });
+    say("Preview only: nothing is booked.", "ok");
+    stopTripPolling();
+    S.trip = null;
+    renderPlan(plan, null);
+  } catch (err) { say(err.message, "err"); }
+});
+
+$("#compare-btn").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/route", { method: "POST", body: { from: S.origin, to: S.dest } });
+    const d = r.dijkstra, a = r.astar;
+    say("");
+    $("#trip-out").innerHTML = `
+      <h2 class="sub">Fastest road route, ignoring the battery</h2>
+      <table class="grid"><tr><th>Search</th><th>Time</th><th>Distance</th><th>Nodes explored</th><th>µs</th></tr>
+      <tr><td>Dijkstra</td><td>${mins(d.path.minutes)}</td><td class="num">${d.path.km.toFixed(1)} km</td><td class="num">${d.path.visited}</td><td class="num">${d.micros}</td></tr>
+      <tr><td>A*</td><td>${mins(a.path.minutes)}</td><td class="num">${a.path.km.toFixed(1)} km</td><td class="num">${a.path.visited}</td><td class="num">${a.micros}</td></tr></table>
+      <p class="note">Both find a route with the same travel time. A* explores ${Math.round(100 * a.path.visited / d.path.visited)}% of the nodes because it heads toward the destination first.</p>`;
+    drawRoute([{ path: a.path.nodes }], null);
+  } catch (err) { say(err.message, "err"); }
+});
+
+function drawRoute(legs, position) {
+  const L = S.layers.route;
+  L.replaceChildren();
+  const now = Date.now();
+  for (const leg of legs) {
+    const pts = leg.path.map((id) => `${S.nodes[id].x},${S.nodes[id].y}`).join(" ");
+    svg("polyline", { points: pts, class: "route-case", "stroke-width": 2.1 }, L);
+    const done = leg.arrive && new Date(leg.arrive).getTime() < now;
+    svg("polyline", { points: pts, class: "route" + (done ? " done" : ""), "stroke-width": 1.2 }, L);
+  }
+  const C = S.layers.car;
+  C.replaceChildren();
+  if (position && position.phase !== "not_started") {
+    svg("circle", { class: "car", cx: position.x, cy: position.y, r: 1.3 }, C);
+  }
+}
+
+function renderPlan(plan, trip) {
+  drawRoute(plan.legs, trip?.position);
+  const bookings = trip?.bookings || [];
+  const liveFor = (st) => bookings.find((b) => b.charger_id === st.charger_id && new Date(b.start).getTime() === new Date(st.start).getTime());
+  const cancelled = bookings.filter((b) => b.status === "cancelled" && !plan.stops.some((s) => s.charger_id === b.charger_id && new Date(s.start).getTime() === new Date(b.start).getTime()));
+
+  let items = `<li><div class="t">Leave at ${hhmm(plan.depart)}</div><div class="d">Battery ${pct(plan.legs[0]?.start_soc ?? 0)}</div></li>`;
+  plan.legs.forEach((leg, i) => {
+    const st = plan.stops[i];
+    if (!st) return;
+    const b = liveFor(st);
+    const wait = (new Date(st.start) - new Date(st.arrive)) / 60000;
+    items += `<li class="stop">
+      <div class="t">${esc(st.station_name)}, charger ${st.charger_id} (${st.charger_kw} kW)</div>
+      <div class="d">Arrive ${hhmm(st.arrive)} at ${pct(st.arrive_soc)}${wait >= 1 ? `, wait ${Math.round(wait)} min` : ""}.
+      Charge ${hhmm(st.start)}–${hhmm(st.end)} to ${pct(st.depart_soc)} (${st.energy_kwh.toFixed(1)} kWh).
+      ${b ? `<span class="booking-st ${b.status}">Booking ${b.id}: ${b.status.replace("_", " ")}</span>` : ""}</div></li>`;
+  });
+  for (const b of cancelled) {
+    items += `<li class="gone"><div class="t">Charger ${b.charger_id}, ${hhmm(b.start)}–${hhmm(b.end)}</div>
+      <div class="d">${esc(b.cancel_reason || b.status)}</div></li>`;
+  }
+  items += `<li><div class="t">Arrive at ${hhmm(plan.arrive)}</div><div class="d">Battery ${pct(plan.final_soc)}</div></li>`;
+
+  const head = trip
+    ? `<div class="trip-head"><h3>Trip ${trip.id}, revision ${trip.revision}</h3><span class="status ${trip.status}">${trip.status}</span></div>
+       ${trip.note ? `<div class="trip-note">${esc(trip.note)}</div>` : ""}
+       ${trip.position ? `<p class="note">Car now: ${trip.position.phase.replace("_", " ")}, about ${pct(trip.position.soc)} battery.</p>` : ""}`
+    : `<div class="trip-head"><h3>Route preview</h3></div>`;
+  const pending = bookings.some((b) => b.status === "pending_payment");
+  const live = trip && ["planned", "replanning"].includes(trip.status);
+  const actions = trip && live ? `<div class="actions">
+      ${pending ? `<button class="primary" id="pay-btn">Pay for all stops</button>` : ""}
+      ${plan.stops.length ? `<button id="fault-btn" title="Makes the next stop's charger overheat in the simulator">Make next charger overheat</button>` : ""}
+      <button id="cancel-trip-btn">Cancel trip</button></div>` : "";
+
+  $("#trip-out").innerHTML = `${head}
+    <div class="trip-stats">
+      <div>${mins((new Date(plan.arrive) - new Date(plan.depart)) / 60000)}<small>door to door</small></div>
+      <div>${plan.km.toFixed(0)} km<small>${mins(plan.drive_minutes)} driving</small></div>
+      <div>${plan.stops.length}<small>charging ${plan.stops.length === 1 ? "stop" : "stops"}, ${mins(plan.charge_minutes)}</small></div>
+      <div>${plan.states_visited}<small>planner states</small></div>
+    </div>
+    ${actions}
+    <ol class="itin">${items}</ol>`;
+
+  if (trip) {
+    $("#pay-btn")?.addEventListener("click", async () => {
+      const r = await api(`/api/trips/${trip.id}/pay`, { method: "POST" });
+      say(`Paid. ${r.confirmed} bookings confirmed.`, "ok");
+      refreshTrip();
+    });
+    $("#fault-btn")?.addEventListener("click", async () => {
+      try {
+        const r = await api(`/api/trips/${trip.id}/fault-next-stop`, { method: "POST" });
+        say(`Charger ${r.charger_id} at ${r.station} is heating up. Telemetry should take it out of service within about 40 seconds, then the trip re-plans.`, "");
+      } catch (err) { say(err.message, "err"); }
+    });
+    $("#cancel-trip-btn")?.addEventListener("click", async () => {
+      await api(`/api/trips/${trip.id}/cancel`, { method: "POST" });
+      say(`Trip ${trip.id} cancelled and its slots released.`, "ok");
+      refreshTrip(); loadTrips();
+    });
+  }
+}
+
+function showTrip(t) {
+  S.trip = t;
+  S.origin = t.origin; S.dest = t.dest;
+  drawPins(); updateForm();
+  renderPlan(t.plan, t);
+  stopTripPolling();
+  S.tripTimer = setInterval(refreshTrip, 3000);
+}
+function stopTripPolling() { if (S.tripTimer) clearInterval(S.tripTimer); S.tripTimer = null; }
+async function refreshTrip() {
+  if (!S.trip) return;
+  try {
+    const t = await api(`/api/trips/${S.trip.id}`);
+    const changed = t.revision !== S.trip.revision || t.status !== S.trip.status;
+    S.trip = t;
+    if (changed) {
+      say(t.status === "replanning" ? "A charger on your route failed. Re-planning…" : t.note || "", t.status === "failed" ? "err" : "ok");
+      loadTrips();
+    }
+    if (!$("#tab-trip").hidden || changed) renderPlan(t.plan, t);
+    else drawRoute(t.plan.legs, t.position);
+  } catch { /* keep polling */ }
+}
+
+async function loadTrips() {
+  const trips = await api("/api/trips?limit=8");
+  $("#trip-list").innerHTML = trips.length
+    ? trips.map((t) => `<li data-id="${t.id}"><span>Trip ${t.id}, ${t.plan.stops.length} stops, arrive ${hhmm(t.plan.arrive)}</span><span class="status ${t.status}">${t.status}</span></li>`).join("")
+    : `<li>No trips yet. Pick two points on the map to plan one.</li>`;
+  $("#trip-list").querySelectorAll("li[data-id]").forEach((li) =>
+    li.addEventListener("click", async () => showTrip(await api(`/api/trips/${li.dataset.id}`))));
+}
+
+// ---------- chargers ----------
+function renderStations() {
+  const html = S.stations.map((st) => {
+    const rows = st.chargers.map((c) => {
+      const tl = S.telemetry.get(c.id);
+      const t = tl?.temp_avg_30s ?? 0;
+      const hot = c.health === "overheated";
+      const tag = hot ? `<span class="tag hot">out of service</span>`
+        : tl?.latest?.status === 1 ? `<span class="tag busy">${tl.latest.power_kw.toFixed(0)} kW</span>`
+        : `<span class="tag idle">idle</span>`;
+      return `<div class="chg${S.selCharger === c.id ? " sel" : ""}" data-id="${c.id}" tabindex="0" role="button">
+        <span class="lbl">${esc(c.label)}</span><span class="kw">#${c.id}, ${c.max_kw} kW, ${c.next_bookings} bookings next 4 h</span>
+        ${tag}<span class="temp ${t >= 70 ? "hot" : t >= 55 ? "warm" : ""}">${t ? t.toFixed(1) + " °C" : "–"}</span></div>`;
+    }).join("");
+    return `<div class="station-block" id="st-${st.id}"><h3>${esc(st.name)}</h3>${rows}</div>`;
+  }).join("");
+  $("#station-list").innerHTML = html;
+  $("#station-list").querySelectorAll(".chg").forEach((el) => {
+    const open = () => selectCharger(+el.dataset.id);
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+  });
+}
+
+function selectCharger(id) {
+  S.selCharger = id;
+  renderStations();
+  loadChargerDetail();
+  if (S.chartTimer) clearInterval(S.chartTimer);
+  S.chartTimer = setInterval(loadChargerDetail, 4000);
+  $("#tab-chargers").scrollTop = 0;
+}
+
+function lineChart(series, opts) {
+  // series: [{points:[[t,v]], cls}], shared x (time) axis, own y scale per chart.
+  const W = 400, H = 130, P = { l: 30, r: 6, t: 8, b: 16 };
+  const all = series.flatMap((s) => s.points);
+  if (all.length < 2) return `<p class="note">Not enough data yet.</p>`;
+  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]));
+  const vMax = Math.max(opts.min ?? 0, ...all.map((p) => p[1])) * 1.08 || 1;
+  const x = (t) => P.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - P.l - P.r);
+  const y = (v) => H - P.b - (v / vMax) * (H - P.t - P.b);
+  let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label)}">`;
+  out += `<line class="ax" x1="${P.l}" x2="${W - P.r}" y1="${H - P.b}" y2="${H - P.b}"/>`;
+  out += `<text x="2" y="${P.t + 8}">${Math.round(vMax)}</text><text x="2" y="${H - P.b}">0</text>`;
+  out += `<text x="${P.l}" y="${H - 3}">${hhmm(t0)}</text><text x="${W - P.r - 30}" y="${H - 3}">${hhmm(t1)}</text>`;
+  if (opts.limit) out += `<line class="lim" x1="${P.l}" x2="${W - P.r}" y1="${y(opts.limit)}" y2="${y(opts.limit)}"/>`;
+  for (const s of series) {
+    out += `<polyline class="${s.cls}" vector-effect="non-scaling-stroke" points="${s.points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ")}"/>`;
+  }
+  return out + "</svg>";
+}
+
+async function loadChargerDetail() {
+  const id = S.selCharger;
+  if (!id) return;
+  const d = await api(`/api/chargers/${id}/series?hours=2`);
+  const st = S.stations.find((s) => s.chargers.some((c) => c.id === id));
+  const c = st?.chargers.find((c) => c.id === id);
+  const tl = S.telemetry.get(id);
+  const live = d.live.map((r) => [new Date(r.ts).getTime(), r]);
+  const roll = d.rollup.map((p) => [new Date(p.bucket).getTime(), p]);
+  const energy = d.rollup.reduce((a, p) => a + p.energy_kwh, 0);
+  $("#charger-detail").innerHTML = `<div class="detail">
+    <h3>${esc(st?.name)} ${esc(c?.label)}, charger ${id}</h3>
+    <div class="note">${c?.max_kw} kW. Status: ${esc(c?.status)}. Health: <b>${esc(c?.health)}</b>.</div>
+    <div class="stats3">
+      <div>${tl?.last_1m.avg_power_kw.toFixed(1) ?? "–"} kW<small>average, last minute</small></div>
+      <div>${tl?.temp_avg_30s.toFixed(1) ?? "–"} °C<small>average, last 30 s</small></div>
+      <div>${energy.toFixed(1)} kWh<small>delivered, last 2 h</small></div>
+    </div>
+    <div class="actions">
+      <button class="mini danger" id="heat-btn">Make it overheat</button>
+      <button class="mini" id="cool-btn">Cool it down</button>
+    </div>
+    <div class="chart-key"><span class="ck-p"><b>Power</b> kW</span><span class="ck-t"><b>Temperature</b> °C, dashed line at 70</span></div>
+    <p class="note" style="margin:6px 0 0">Last 10 minutes from the in-memory ring buffer</p>
+    ${lineChart([{ points: live.map(([t, r]) => [t, r.power_kw]), cls: "p" }], { label: "power, last 10 minutes" })}
+    ${lineChart([{ points: live.map(([t, r]) => [t, r.temp_c]), cls: "tmp" }], { label: "temperature, last 10 minutes", limit: 70, min: 80 })}
+    <p class="note" style="margin:6px 0 0">Last 2 hours from the per-minute rollup table</p>
+    ${lineChart([{ points: roll.map(([t, p]) => [t, p.avg_power_kw]), cls: "p" }], { label: "power per minute, last 2 hours" })}
+  </div>`;
+  $("#heat-btn").addEventListener("click", () => api(`/api/chargers/${id}/overheat`, { method: "POST" }));
+  $("#cool-btn").addEventListener("click", () => api(`/api/chargers/${id}/cool`, { method: "POST" }));
+}
+
+// ---------- jobs ----------
+async function loadJobs() {
+  const [j, wfs, parts] = await Promise.all([api("/api/jobs?limit=40"), api("/api/workflows"), api("/api/telemetry/partitions")]);
+  $("#job-counts").innerHTML = (j.counts || []).map((c) => `<div>${c.n.toLocaleString()}<small>${c.status}</small></div>`).join("");
+  $("#jobs-table").innerHTML = `<tr><th>#</th><th>Kind</th><th>Priority</th><th>Status</th><th>Tries</th><th>Note</th></tr>` +
+    j.jobs.map((x) => `<tr><td class="num">${x.id}</td><td>${esc(x.kind)}</td><td class="num">${x.priority}</td>
+      <td class="js-${x.status}">${x.status}</td><td class="num">${x.attempts}/${x.max_attempts}</td>
+      <td>${x.status === "queued" && new Date(x.run_at) > Date.now() ? "runs at " + hhmm(x.run_at) : esc(x.last_error || "")}</td></tr>`).join("");
+  $("#workflows").innerHTML = wfs.length ? wfs.map((w) => `<div class="wf">
+      <div class="wf-head"><span>${esc(w.name)} #${w.id}, ${hhmm(w.created_at)}</span><span class="js-${w.status === "running" ? "running" : w.status === "failed" ? "dead" : "succeeded"}">${w.status}</span></div>
+      <div class="wf-steps">${w.jobs.map((s) => `<span class="js-${s.status}" title="${esc(s.error || "")}">${esc(s.kind)}${s.depends_on.length ? ` after #${s.depends_on.join(", #")}` : ""}: #${s.id}</span>`).join("")}</div>
+    </div>`).join("") : `<p class="note">No workflow has run yet. The nightly chain runs at 00:05 UTC, or start one now.</p>`;
+  const wm = Object.fromEntries((parts.watermarks || []).map((w) => [w.name, w.done_until]));
+  $("#partitions").innerHTML = `<table class="grid"><tr><th>Partition</th><th>Rows (estimate)</th><th>Size</th></tr>` +
+    (parts.partitions || []).map((p) => `<tr><td>${esc(p.name)}</td><td class="num">${p.rows.toLocaleString()}</td><td class="num">${(p.size_bytes / 1024).toFixed(0)} kB</td></tr>`).join("") +
+    `</table><p class="note">${wm.minute ? `Per-minute summaries are complete up to ${hhmm(wm.minute)}.` : "Per-minute summaries start once the first full minute of readings has closed."}
+    ${wm.hour ? `Hourly summaries are complete up to ${hhmm(wm.hour)}.` : "Hourly summaries start once the first full hour has closed."}</p>`;
+}
+$("#nightly-btn").addEventListener("click", async () => {
+  const r = await api("/api/workflows/nightly", { method: "POST" });
+  say(`Started workflow ${r.workflow_id}.`, "ok");
+  loadJobs();
+});
+
+// ---------- lab ----------
+$("#lab-btn").addEventListener("click", async () => {
+  const btn = $("#lab-btn");
+  btn.disabled = true; btn.textContent = "Racing…";
+  try {
+    const rows = await api("/api/lab/booking-race", { method: "POST", body: { strategy: "all", n: +$("#lab-n").value, charger_id: +$("#lab-charger").value } });
+    $("#lab-table").innerHTML = `<tr><th>Strategy</th><th>Won</th><th>Refused</th><th>Retries</th><th>Double booked</th><th>ms</th></tr>` +
+      rows.map((r) => `<tr><td>${r.strategy}</td><td class="num">${r.succeeded}</td><td class="num">${r.rejected}</td><td class="num">${r.retries}</td>
+        <td class="num ${r.double_booked ? "bad" : "good"}">${r.double_booked}</td><td class="num">${r.millis.toFixed(0)}</td></tr>`).join("");
+  } catch (err) { $("#lab-table").innerHTML = `<tr><td class="bad">${esc(err.message)}</td></tr>`; }
+  btn.disabled = false; btn.textContent = "Run the race";
+});
+
+// ---------- audit ----------
+async function loadAudit() {
+  const rows = await api("/api/audit?limit=60");
+  $("#audit").innerHTML = rows.map((r) => {
+    let change = "";
+    if (r.change && r.action === "UPDATE") {
+      change = Object.entries(r.change).map(([k, v]) => `${k}: ${JSON.stringify(v.from)} → ${JSON.stringify(v.to)}`).join("; ");
+    } else if (r.change) {
+      const c = r.change;
+      change = c.slot ? `charger ${c.charger_id}, ${esc(c.slot)}, ${c.status}` : Object.entries(c).slice(0, 4).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("; ");
+    }
+    return `<li><span class="who">${esc(r.actor)}</span> ${r.action.toLowerCase()} ${esc(r.table)} ${r.row_id ?? ""} at ${new Date(r.at).toLocaleTimeString()}
+      <div class="chg-list">${esc(change)}</div></li>`;
+  }).join("") || `<li>Nothing recorded yet.</li>`;
+}
+
+// ---------- tabs ----------
+let tabTimer = null;
+function switchTab(name) {
+  document.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === name));
+  document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + name));
+  if (tabTimer) clearInterval(tabTimer);
+  if (name === "jobs") { loadJobs(); tabTimer = setInterval(loadJobs, 3000); }
+  if (name === "audit") { loadAudit(); tabTimer = setInterval(loadAudit, 4000); }
+  if (name === "chargers") renderStations();
+}
+document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+// ---------- boot ----------
+(async function boot() {
+  await drawMap();
+  S.drivers = await api("/api/drivers");
+  $("#driver").innerHTML = S.drivers.filter((d) => !d.email.startsWith("fleet"))
+    .map((d) => `<option value="${d.id}">${esc(d.name)}, ${d.battery_kwh} kWh, about ${Math.round(d.battery_kwh / d.kwh_per_km)} km range</option>`).join("");
+  S.stations = await api("/api/stations");
+  drawStations();
+  startLive();
+  loadTrips();
+  updateForm();
+})();

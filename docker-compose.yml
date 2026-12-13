@@ -1,0 +1,13 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ev
+      POSTGRES_PASSWORD: ev
+      POSTGRES_DB: ev
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - evdata:/var/lib/postgresql/data
+volumes:
+  evdata:

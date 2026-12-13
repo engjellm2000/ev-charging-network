@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chargeway: EV trip planner and charger network</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <main class="mapwrap">
+    <header class="masthead">
+      <h1>Chargeway</h1>
+      <p id="live-line">Connecting to the network…</p>
+    </header>
+    <svg id="map" role="img" aria-label="Road map of the region with charging stations"></svg>
+    <div class="hint" id="map-hint">Click the map to set where you start, then click again for where you're going.</div>
+    <div class="legend" aria-hidden="true">
+      <span><i class="lg-hwy"></i>Highway, 110 km/h</span>
+      <span><i class="lg-road"></i>Local road, 50 km/h</span>
+      <span><i class="lg-ok"></i>Charger free</span>
+      <span><i class="lg-busy"></i>All chargers busy</span>
+      <span><i class="lg-hot"></i>Overheated</span>
+    </div>
+  </main>
+
+  <aside class="panel">
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="trip" aria-selected="true">Trip</button>
+      <button role="tab" data-tab="chargers">Chargers</button>
+      <button role="tab" data-tab="jobs">Jobs</button>
+      <button role="tab" data-tab="lab">Booking lab</button>
+      <button role="tab" data-tab="audit">Audit</button>
+    </nav>
+
+    <section class="tab" id="tab-trip">
+      <form id="trip-form">
+        <div class="ends">
+          <div><span class="pin a">A</span><span id="origin-label">Pick a start on the map</span></div>
+          <div><span class="pin b">B</span><span id="dest-label">Pick a destination</span></div>
+        </div>
+        <label>Driver and car
+          <select id="driver"></select>
+        </label>
+        <div class="row2">
+          <label>Battery at start <output id="soc-out">35%</output>
+            <input type="range" id="soc" min="15" max="100" value="35">
+          </label>
+          <label>Keep in reserve <output id="res-out">10%</output>
+            <input type="range" id="reserve" min="5" max="30" value="10">
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="primary" id="book-btn" disabled>Plan and book stops</button>
+          <button type="button" id="preview-btn" disabled>Preview only</button>
+          <button type="button" id="compare-btn" disabled>Compare Dijkstra and A*</button>
+        </div>
+      </form>
+      <div id="msg" role="status" aria-live="polite"></div>
+      <div id="trip-out"></div>
+      <h2 class="sub">Recent trips</h2>
+      <ul id="trip-list" class="plain"></ul>
+    </section>
+
+    <section class="tab" id="tab-chargers" hidden>
+      <p class="note">Live readings come in every 2 seconds from each charger. Temperature is smoothed over 30 seconds. Above 70 °C the charger is taken out of service and its bookings are re-planned.</p>
+      <div id="charger-detail"></div>
+      <div id="station-list"></div>
+    </section>
+
+    <section class="tab" id="tab-jobs" hidden>
+      <div class="actions"><button id="nightly-btn" class="primary">Run nightly chain now</button></div>
+      <div id="job-counts" class="counts"></div>
+      <h2 class="sub">Nightly workflows</h2>
+      <div id="workflows"></div>
+      <h2 class="sub">Telemetry storage</h2>
+      <div id="partitions"></div>
+      <h2 class="sub">Latest jobs</h2>
+      <table class="grid" id="jobs-table"></table>
+    </section>
+
+    <section class="tab" id="tab-lab" hidden>
+      <p class="note">Many drivers try to book the same charger for overlapping times at the same moment. Each strategy runs that race, and the table counts how many double bookings it let through.</p>
+      <div class="row2">
+        <label>Drivers racing <input type="number" id="lab-n" value="20" min="2" max="50"></label>
+        <label>Charger <input type="number" id="lab-charger" value="1" min="1"></label>
+      </div>
+      <div class="actions"><button id="lab-btn" class="primary">Run the race</button></div>
+      <table class="grid" id="lab-table"></table>
+      <dl class="explain">
+        <dt>naive</dt><dd>Check for an overlap, then insert. Everyone checks before anyone inserts.</dd>
+        <dt>repeatable_read</dt><dd>Same code with snapshot isolation. Nobody updates the same row, so nothing conflicts.</dd>
+        <dt>serializable</dt><dd>Postgres detects the read/write cycle and aborts the losers, who retry.</dd>
+        <dt>for_update</dt><dd>Lock the charger row first, so bookers for one charger take turns.</dd>
+        <dt>exclusion</dt><dd>A plain insert. The table constraint rejects any overlapping live slot.</dd>
+      </dl>
+    </section>
+
+    <section class="tab" id="tab-audit" hidden>
+      <p class="note">Written by a database trigger on every change to bookings, chargers and trips, with who made it.</p>
+      <ul id="audit" class="plain audit"></ul>
+    </section>
+  </aside>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
