@@ -26,8 +26,8 @@ jobs:
       # The tests create their own ev_test_<package> databases here.
       DATABASE_URL: postgres://ev:ev@localhost:5432/ev?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Formatting
@@ -42,6 +42,6 @@ jobs:
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the container image
         run: docker build -t evcharge:ci .
